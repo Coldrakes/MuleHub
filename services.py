@@ -49,8 +49,33 @@ class Catalog:
         return request(f"https://api.themoviedb.org/3/{path}?{query}", self.token)
 
     def search(self, query):
-        results = self.get("search/multi", query=query)["results"]
-        return [item for item in results if item["media_type"] in {"movie", "tv"}]
+        return self.media("search/multi", query=query)
+
+    def shelves(self, kind):
+        trending = self.media(f"trending/{kind or 'all'}/week")
+        if not kind:
+            return [
+                ("En tendencia", trending),
+                ("Películas populares", self.browse("movie", "movie/popular")),
+                ("Series populares", self.browse("tv", "tv/popular")),
+                ("Películas de acción", self.browse("movie", "discover/movie", with_genres=28)),
+                ("Series de comedia", self.browse("tv", "discover/tv", with_genres=35)),
+            ]
+        popular = self.browse(kind, f"{kind}/popular")
+        genres = (("Acción", 28), ("Ciencia ficción", 878)) if kind == "movie" else (
+            ("Comedia", 35), ("Crimen", 80),
+        )
+        return [
+            ("En tendencia", trending),
+            ("Más populares", popular),
+            *[(name, self.browse(kind, f"discover/{kind}", with_genres=genre)) for name, genre in genres],
+        ]
+
+    def browse(self, kind, path, **params):
+        return [{**item, "media_type": kind} for item in self.get(path, **params)["results"]]
+
+    def media(self, path, **params):
+        return [item for item in self.get(path, **params)["results"] if item["media_type"] in {"movie", "tv"}]
 
 
 def normalize(value):
@@ -181,6 +206,9 @@ class Mule:
 
     def call(self, path, body=None, method=None):
         return request(self.base + path, self.token, body, method)
+
+    def downloads(self):
+        return self.call("downloads?status=all")["downloads"]
 
     def search(self, query, network):
         started = self.call("search", {"query": query, "type": network, "file_type": "video"})

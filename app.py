@@ -1,95 +1,370 @@
-import re
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from html import escape
 from pathlib import Path
 
-from PySide6.QtCore import QTimer, Qt
-from PySide6.QtGui import QPixmap
+from PySide6.QtCore import QRectF, QSize, QTimer, Qt
+from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QDialog, QHBoxLayout, QLabel, QLineEdit,
-    QListWidget, QMessageBox, QPushButton, QSplitter, QVBoxLayout, QWidget,
+    QApplication, QButtonGroup, QComboBox, QDialog, QHBoxLayout, QLabel, QLineEdit,
+    QListView, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QScrollArea,
+    QSizePolicy, QStackedWidget, QVBoxLayout, QWidget,
 )
 
+from media_detail import MediaPage, SeriesPage, image_path, portrait_icon
 from preferences import OptionsDialog, PreferenceStore
 from services import Catalog, Mule, ServiceError, request, title, year
 
 
-VERSION = "0.0.3-alpha"
+VERSION = "0.0.4-alpha"
+ART_SIZE = QSize(200, 300)
+
+
+def poster_path(item):
+    return image_path(item.get("poster_path"))
+
+
+def poster_icon(image, media_type):
+    movie = media_type == "movie"
+    poster = QPixmap(ART_SIZE)
+    poster.fill(Qt.GlobalColor.transparent)
+    with QPainter(poster) as painter:
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        frame = QPainterPath()
+        frame.addRoundedRect(QRectF(poster.rect()), 9, 9)
+        painter.setClipPath(frame)
+        if image:
+            cover = image.scaled(
+                ART_SIZE, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation,
+            )
+            painter.drawPixmap((poster.width() - cover.width()) // 2, (poster.height() - cover.height()) // 2, cover)
+        else:
+            painter.fillRect(poster.rect(), QColor("#29364c"))
+            painter.setPen(QColor("#c1cde0"))
+            painter.drawText(poster.rect(), Qt.AlignmentFlag.AlignCenter, "Sin póster")
+        badge = QRectF(10, 10, 82 if movie else 57, 27)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#123c36" if movie else "#372958"))
+        painter.drawRoundedRect(badge, 5, 5)
+        painter.setPen(QColor("#a1f2d5" if movie else "#e2d6ff"))
+        font = painter.font()
+        font.setPixelSize(15)
+        font.setWeight(QFont.Weight.DemiBold)
+        painter.setFont(font)
+        painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, "Película" if movie else "Serie")
+    return QIcon(poster)
+
+
+def interface_icon(name):
+    pixmap = QPixmap(48, 48)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    with QPainter(pixmap) as painter:
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.scale(2, 2)
+        painter.setPen(QPen(QColor("#c6e7de"), 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        if name == "explore":
+            painter.drawEllipse(3, 3, 18, 18)
+            compass = QPainterPath()
+            compass.moveTo(16, 8)
+            compass.lineTo(13.5, 13.5)
+            compass.lineTo(8, 16)
+            compass.lineTo(10.5, 10.5)
+            compass.closeSubpath()
+            painter.drawPath(compass)
+        elif name == "movie":
+            painter.drawRoundedRect(QRectF(3, 4, 18, 16), 2, 2)
+            painter.drawLine(7, 4, 7, 20)
+            painter.drawLine(17, 4, 17, 20)
+            painter.drawLine(3, 12, 21, 12)
+        elif name == "tv":
+            painter.drawRoundedRect(QRectF(3, 4, 18, 13), 2, 2)
+            painter.drawLine(12, 17, 12, 21)
+            painter.drawLine(8, 21, 16, 21)
+        elif name == "queue":
+            painter.drawEllipse(3, 3, 18, 18)
+            painter.drawLine(12, 7, 12, 12)
+            painter.drawLine(12, 12, 16, 12)
+        elif name == "settings":
+            for y, point in ((6, 9), (12, 15), (18, 11)):
+                painter.drawLine(3, y, point - 2, y)
+                painter.drawLine(point + 2, y, 21, y)
+                painter.drawEllipse(point - 2, y - 2, 4, 4)
+        elif name == "search":
+            painter.drawEllipse(4, 4, 11, 11)
+            painter.drawLine(14, 14, 20, 20)
+        elif name == "user":
+            painter.drawEllipse(8, 4, 8, 8)
+            painter.drawArc(QRectF(4, 14, 16, 12), 0, 180 * 16)
+    pixmap.setDevicePixelRatio(2)
+    return QIcon(pixmap)
+
+
+class CarouselView(QListWidget):
+    def wheelEvent(self, event):
+        event.ignore()
 
 
 class Window(QWidget):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("MuleHub")
-        self.resize(960, 680)
+        self.resize(1240, 800)
+        self.setMinimumSize(480, 440)
+        self.setStyleSheet(Path(__file__).with_name("catalog.qss").read_text(encoding="utf-8"))
         self.executor = ThreadPoolExecutor(max_workers=1)
-        self.items = []
+        self.artwork_executor = ThreadPoolExecutor(max_workers=4)
+        self.artwork_jobs = {}
+        self.artwork = {}
+        self.catalog_pages = {}
+        self.shelves = []
+        self.kind = ""
+        self.detail_item = None
+        self.compact_layout = None
+        self.compact_navigation = None
+        self.poster_width = 136
         self.timer = QTimer(self)
         self.timer.setInterval(100)
         self.timer.timeout.connect(self.finish_work)
+        self.artwork_timer = QTimer(self)
+        self.artwork_timer.setInterval(125)
+        self.artwork_timer.timeout.connect(self.update_artwork)
 
         self.store = PreferenceStore()
         self.preferences, warning = self.store.load()
 
         self.query = QLineEdit()
-        self.query.setPlaceholderText("Título de una película o serie")
+        self.query.setObjectName("catalogQuery")
+        self.query.setPlaceholderText("Buscar películas o series")
+        self.query.setClearButtonEnabled(True)
         self.query.returnPressed.connect(self.search_catalog)
-        search_button = QPushButton("Buscar en TMDB")
+        search_button = QPushButton()
+        search_button.setObjectName("searchButton")
+        search_button.setIcon(interface_icon("search"))
+        search_button.setAccessibleName("Buscar")
+        search_button.setToolTip("Buscar")
         search_button.clicked.connect(self.search_catalog)
-        options_button = QPushButton("Opciones")
-        options_button.clicked.connect(self.show_options)
-        search_bar = QHBoxLayout()
-        search_bar.addWidget(self.query)
-        search_bar.addWidget(search_button)
-        search_bar.addWidget(options_button)
+        self.avatar = QLabel()
+        self.avatar.setObjectName("avatar")
+        self.avatar.setPixmap(interface_icon("user").pixmap(QSize(22, 22), self.devicePixelRatioF()))
+        self.avatar.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.avatar.setFixedSize(38, 38)
+        self.avatar.setAccessibleName("Usuario")
+        self.sidebar = QWidget()
+        self.sidebar.setObjectName("sidebar")
+        self.brand = QLabel("MuleHub")
+        self.brand.setObjectName("brand")
+        self.brand.setAccessibleName("MuleHub")
+        navigation_layout = QVBoxLayout(self.sidebar)
+        navigation_layout.setContentsMargins(10, 16, 10, 12)
+        navigation_layout.setSpacing(8)
+        navigation_layout.addWidget(self.brand)
+        navigation_layout.addSpacing(15)
+        self.navigation = QButtonGroup(self)
+        self.nav_buttons = {}
+        self.nav_labels = {}
+        entries = (
+            ("Descubrir", "", "explore"),
+            ("Películas", "movie", "movie"),
+            ("Series", "tv", "tv"),
+            ("Solicitudes", "queue", "queue"),
+            ("Ajustes", "settings", "settings"),
+        )
+        for label, kind, icon in entries:
+            button = QPushButton(label)
+            button.setObjectName("nav")
+            button.setIcon(interface_icon(icon))
+            button.setIconSize(QSize(21, 21))
+            button.setAccessibleName(label)
+            button.setToolTip(label)
+            self.nav_labels[kind] = label
+            self.nav_buttons[kind] = button
+            if kind == "settings":
+                button.clicked.connect(self.show_options)
+            else:
+                button.setCheckable(True)
+                self.navigation.addButton(button)
+                if kind == "queue":
+                    button.clicked.connect(self.show_queue)
+                else:
+                    button.clicked.connect(lambda _checked, tab=kind: self.load_catalog(tab))
+            navigation_layout.addWidget(button)
+        navigation_layout.addStretch()
+        self.nav_buttons[""].setChecked(True)
+        query_layout = QHBoxLayout()
+        query_layout.addWidget(self.query, 1)
+        query_layout.addWidget(search_button)
+        query_layout.addSpacing(4)
+        query_layout.addWidget(self.avatar)
 
-        self.results = QListWidget()
-        self.results.currentRowChanged.connect(self.show_title)
-        self.poster = QLabel()
-        self.summary = QLabel()
-        self.summary.setWordWrap(True)
-        self.summary.setTextFormat(Qt.TextFormat.PlainText)
-        self.season = QComboBox()
-        self.season.currentIndexChanged.connect(self.load_episodes)
-        self.episode = QComboBox()
-        self.episode.currentIndexChanged.connect(self.update_download_button)
-        self.download_button = QPushButton("Buscar archivo en aMule")
-        self.download_button.setEnabled(False)
-        self.download_button.clicked.connect(self.find_download)
-        self.season.hide()
-        self.episode.hide()
-        details = QWidget()
-        detail_layout = QVBoxLayout(details)
-        for widget in (self.poster, self.summary, self.season, self.episode, self.download_button):
-            detail_layout.addWidget(widget)
-        detail_layout.addStretch()
-        splitter = QSplitter()
-        splitter.addWidget(self.results)
-        splitter.addWidget(details)
-        splitter.setSizes([370, 550])
+        self.pages = QStackedWidget()
+        self.catalog_page = QScrollArea()
+        self.catalog_page.setObjectName("catalogScroll")
+        self.catalog_page.setWidgetResizable(True)
+        self.catalog_page.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.catalog_content = QWidget()
+        self.catalog_page.setWidget(self.catalog_content)
+        self.shelf_layout = QVBoxLayout(self.catalog_content)
+        self.shelf_layout.setContentsMargins(0, 0, 10, 0)
+        self.shelf_layout.setSpacing(22)
+        self.shelf_layout.addStretch()
+        self.pages.addWidget(self.catalog_page)
 
-        hint = "Busca un título para empezar." if self.preferences.catalog_token else "Configura tu token de TMDB en Opciones."
+        self.search_page = QWidget()
+        search_layout = QVBoxLayout(self.search_page)
+        search_layout.setContentsMargins(0, 0, 0, 0)
+        heading = QLabel("Resultados de búsqueda")
+        heading.setObjectName("sectionTitle")
+        self.results = self.make_card_view("Resultados de búsqueda")
+        search_layout.addWidget(heading)
+        search_layout.addWidget(self.results, 1)
+        self.pages.addWidget(self.search_page)
+        self.return_page = self.catalog_page
+
+        self.queue_page = QWidget()
+        queue_layout = QVBoxLayout(self.queue_page)
+        queue_layout.setContentsMargins(0, 0, 0, 0)
+        queue_header = QHBoxLayout()
+        queue_heading = QLabel("Solicitudes")
+        queue_heading.setObjectName("sectionTitle")
+        refresh = QPushButton("Actualizar")
+        refresh.clicked.connect(self.show_queue)
+        queue_header.addWidget(queue_heading, 1)
+        queue_header.addWidget(refresh)
+        self.queue_list = QListWidget()
+        self.queue_list.setAccessibleName("Cola de descargas de aMule")
+        self.queue_list.setWordWrap(True)
+        queue_layout.addLayout(queue_header)
+        queue_layout.addWidget(self.queue_list, 1)
+        self.pages.addWidget(self.queue_page)
+
+        self.cast_view = self.make_card_view("Reparto", horizontal=True, interactive=False)
+        self.cast_view.setIconSize(QSize(104, 104))
+        self.cast_view.setGridSize(QSize(140, 157))
+        self.cast_view.setFixedHeight(161)
+        self.recommendations = self.make_card_view("Recomendaciones", horizontal=True)
+        self.cast_section = self.carousel("Reparto", self.cast_view)
+        self.recommendations_section = self.carousel("Recomendaciones", self.recommendations)
+        self.movie_page = MediaPage(
+            self.back_to_catalog, lambda: self.find_download(),
+            (self.cast_section, self.recommendations_section),
+        )
+        self.series_page = SeriesPage(
+            self.back_to_catalog, self.load_episodes, self.find_download, self.queue_artwork,
+        )
+        self.pages.addWidget(self.movie_page)
+        self.pages.addWidget(self.series_page)
+
+        hint = "Busca un título para empezar." if self.preferences.catalog_token else "Configura tu token de TMDB en Ajustes."
         self.status = QLabel(warning or hint)
+        self.status.setObjectName("muted")
+        self.status.setWordWrap(True)
         credits = QPushButton("Créditos")
         credits.clicked.connect(self.show_credits)
         footer = QHBoxLayout()
-        footer.addWidget(QLabel("This product uses the TMDB API but is not endorsed or certified by TMDB."))
-        footer.addStretch()
+        attribution = QLabel("This product uses the TMDB API but is not endorsed or certified by TMDB.")
+        attribution.setObjectName("attribution")
+        attribution.setWordWrap(True)
+        footer.addWidget(attribution, 1)
         footer.addWidget(credits)
         self.controls = QWidget()
-        controls_layout = QVBoxLayout(self.controls)
-        controls_layout.addLayout(search_bar)
-        controls_layout.addWidget(splitter, 1)
-        layout = QVBoxLayout(self)
-        layout.addWidget(self.controls, 1)
-        layout.addWidget(self.status)
-        layout.addLayout(footer)
+        controls_layout = QHBoxLayout(self.controls)
+        controls_layout.setContentsMargins(0, 0, 0, 0)
+        controls_layout.setSpacing(0)
+        controls_layout.addWidget(self.sidebar)
+        content = QWidget()
+        content_layout = QVBoxLayout(content)
+        content_layout.setContentsMargins(16, 14, 16, 10)
+        content_layout.setSpacing(14)
+        content_layout.addLayout(query_layout)
+        content_layout.addWidget(self.pages, 1)
+        content_layout.addWidget(self.status)
+        content_layout.addLayout(footer)
+        controls_layout.addWidget(content, 1)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.controls)
+        self.update_layout()
+        if self.preferences.catalog_token:
+            QTimer.singleShot(0, lambda: self.load_catalog(""))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "series_page"):
+            self.update_layout()
+
+    def update_layout(self):
+        sidebar_compact = self.width() < 820
+        if sidebar_compact != self.compact_navigation:
+            self.compact_navigation = sidebar_compact
+            self.sidebar.setFixedWidth(60 if sidebar_compact else 174)
+            self.brand.setText("M" if sidebar_compact else "MuleHub")
+            self.brand.setAlignment(Qt.AlignmentFlag.AlignCenter if sidebar_compact else Qt.AlignmentFlag.AlignLeft)
+            for key, button in self.nav_buttons.items():
+                button.setText("" if sidebar_compact else self.nav_labels[key])
+                button.setProperty("compact", sidebar_compact)
+                button.style().unpolish(button)
+                button.style().polish(button)
+        content_width = self.width() - self.sidebar.width()
+        compact = content_width < 790
+        if compact != self.compact_layout:
+            self.compact_layout = compact
+            self.movie_page.adapt(compact)
+            self.series_page.adapt(compact)
+            if self.detail_item:
+                self.show_poster(self.detail_item)
+        if compact:
+            width = 104 if content_width < 640 else 124
+        else:
+            width = max(146, min(200, content_width // 14 - 18))
+        if self.poster_width != width:
+            self.poster_width = width
+            self.size_cards(self.results)
+            self.size_cards(self.recommendations)
+            for view in self.shelves:
+                self.size_cards(view)
 
     def show_options(self):
         dialog = OptionsDialog(self, self.preferences, self.store)
         if dialog.exec() == QDialog.DialogCode.Accepted:
+            token_changed = self.preferences.catalog_token != dialog.preferences.catalog_token
             self.preferences = dialog.preferences
-            self.status.setText("Opciones guardadas.")
+            self.status.setText("Ajustes guardados.")
+            if token_changed or not self.shelves:
+                self.catalog_pages.clear()
+                if self.preferences.catalog_token:
+                    self.load_catalog(self.kind)
+
+    def show_queue(self):
+        self.kind = ""
+        self.nav_buttons["queue"].setChecked(True)
+        self.pages.setCurrentWidget(self.queue_page)
+        self.queue_list.clear()
+        preferences = self.preferences
+        if not preferences.mule_password:
+            self.status.setText("Configura la contraseña de amuleapi en Ajustes.")
+            return
+        self.run(
+            "Consultando la cola de aMule…",
+            lambda: Mule(preferences.mule_url, preferences.mule_password).downloads(),
+            self.show_downloads,
+        )
+
+    def show_downloads(self, rows):
+        states = {
+            "downloading": "Descargando", "waiting": "En espera", "hashing": "Verificando",
+            "allocating": "Reservando espacio", "paused": "En pausa", "stopped": "Detenida",
+            "completing": "Finalizando", "completed": "Completada", "erroneous": "Error",
+            "insufficient_disk": "Espacio insuficiente",
+        }
+        for row in rows:
+            state = states.get(row.get("status"), "Estado desconocido")
+            percent = row.get("progress", {}).get("percent")
+            progress = f" · {percent:.0f} %" if isinstance(percent, (int, float)) else ""
+            label = f"{row['name']}\n{state}{progress}"
+            item = QListWidgetItem(label)
+            item.setToolTip(escape(label).replace("\n", "<br>"))
+            self.queue_list.addItem(item)
+        self.status.setText(f"Descargas en aMule: {len(rows)}." if rows else "La cola de aMule está vacía.")
 
     def show_credits(self):
         dialog = QMessageBox(self)
@@ -127,99 +402,285 @@ class Window(QWidget):
         query = self.query.text().strip()
         token = self.preferences.catalog_token
         if not token:
-            self.status.setText("Configura el token de lectura de TMDB en Opciones.")
+            self.status.setText("Configura el token de lectura de TMDB en Ajustes.")
             return
         if query:
-            self.run("Buscando en TMDB…", lambda: Catalog(token).search(query), self.show_results)
+            self.run(
+                "Buscando en TMDB…",
+                lambda: Catalog(token).search(query),
+                self.show_results,
+            )
+        else:
+            self.load_catalog(self.kind)
+
+    def load_catalog(self, kind):
+        token = self.preferences.catalog_token
+        self.kind = kind
+        self.nav_buttons[kind].setChecked(True)
+        self.query.clear()
+        if not token:
+            self.status.setText("Configura el token de lectura de TMDB en Ajustes.")
+            return
+        if kind in self.catalog_pages:
+            self.render_shelves(self.catalog_pages[kind])
+        else:
+            self.run(
+                "Cargando catálogo de TMDB…",
+                lambda: Catalog(token).shelves(kind),
+                lambda shelves: self.show_catalog(kind, shelves),
+            )
+
+    def show_catalog(self, kind, shelves):
+        self.catalog_pages[kind] = shelves
+        self.render_shelves(shelves)
+
+    def make_card_view(self, label, horizontal=False, interactive=True):
+        view = CarouselView() if horizontal else QListWidget()
+        view.setViewMode(QListView.ViewMode.IconMode)
+        view.setResizeMode(QListView.ResizeMode.Adjust)
+        view.setMovement(QListView.Movement.Static)
+        view.setWordWrap(True)
+        view.setAccessibleName(label)
+        if interactive:
+            view.itemClicked.connect(self.show_title)
+            view.itemActivated.connect(self.show_title)
+        view.setVerticalScrollMode(QListView.ScrollMode.ScrollPerPixel)
+        if horizontal:
+            view.setFlow(QListView.Flow.LeftToRight)
+            view.setWrapping(False)
+            view.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            view.setHorizontalScrollMode(QListView.ScrollMode.ScrollPerPixel)
+            view.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.size_cards(view)
+        return view
+
+    def size_cards(self, view):
+        width = self.poster_width
+        height = width * 3 // 2
+        view.setIconSize(QSize(width, height))
+        view.setGridSize(QSize(width + 18, height + 49))
+        if not view.isWrapping():
+            view.setFixedHeight(view.gridSize().height() + 4)
+
+    def render_shelves(self, shelves):
+        self.status.clear()
+        while self.shelf_layout.count():
+            old = self.shelf_layout.takeAt(0)
+            if old.widget():
+                old.widget().hide()
+                old.widget().deleteLater()
+        self.shelves.clear()
+        for label, items in shelves:
+            if not items:
+                continue
+            view = self.make_card_view(label, horizontal=True)
+            self.fill_cards(view, items)
+            self.shelves.append(view)
+            self.shelf_layout.addWidget(self.carousel(label, view))
+        self.shelf_layout.addStretch()
+        self.catalog_page.verticalScrollBar().setValue(0)
+        self.pages.setCurrentWidget(self.catalog_page)
+        if not self.shelves:
+            self.status.setText("No hay títulos disponibles en el catálogo.")
+
+    def carousel(self, label, view):
+        shelf = QWidget()
+        layout = QVBoxLayout(shelf)
+        layout.setContentsMargins(0, 0, 0, 0)
+        heading = QLabel(label)
+        heading.setObjectName("sectionTitle")
+        header = QHBoxLayout()
+        header.addWidget(heading, 1)
+        for symbol, direction, action in (("‹", -1, "Anterior"), ("›", 1, "Siguiente")):
+            button = QPushButton(symbol)
+            button.setObjectName("carouselArrow")
+            button.setAccessibleName(f"{action} en {label}")
+            button.clicked.connect(lambda _checked, step=direction: self.scroll_shelf(view, step))
+            header.addWidget(button)
+            scroll = view.horizontalScrollBar()
+
+            def update_arrow(*_args, bar=scroll, control=button, step=direction):
+                edge = bar.minimum() if step < 0 else bar.maximum()
+                control.setEnabled(bar.value() != edge)
+
+            scroll.rangeChanged.connect(update_arrow)
+            scroll.valueChanged.connect(update_arrow)
+            update_arrow()
+        layout.addLayout(header)
+        layout.addWidget(view)
+        return shelf
+
+    def scroll_shelf(self, view, step):
+        bar = view.horizontalScrollBar()
+        width = view.gridSize().width()
+        amount = max(1, view.viewport().width() // width - 1) * width
+        bar.setValue(bar.value() + step * amount)
 
     def show_results(self, items):
+        if self.kind:
+            items = [item for item in items if item["media_type"] == self.kind]
         self.results.clear()
-        self.items = items
-        for item in items:
-            kind = "Película" if item["media_type"] == "movie" else "Serie"
-            self.results.addItem(f"{title(item)} · {year(item) or 'Sin año'} · {kind}")
-        self.status.setText(f"{len(items)} resultados de TMDB.")
+        self.fill_cards(self.results, items)
+        self.nav_buttons[self.kind].setChecked(True)
+        self.pages.setCurrentWidget(self.search_page)
+        self.status.setText(f"Resultados: {len(items)}." if items else "No hay títulos que coincidan.")
 
-    def show_title(self, index):
-        self.poster.clear()
-        self.summary.clear()
-        self.season.hide()
-        self.episode.hide()
-        self.season.blockSignals(True)
-        self.season.clear()
-        self.season.blockSignals(False)
-        self.episode.clear()
-        self.update_download_button()
-        if index < 0:
+    def fill_cards(self, view, items):
+        placeholders = {kind: poster_icon(None, kind) for kind in ("movie", "tv")}
+        for item in items:
+            path = poster_path(item)
+            media_type = item["media_type"]
+            kind = "Película" if media_type == "movie" else "Serie"
+            label = f"{title(item)}\n{year(item) or 'Sin año'}"
+            image = self.artwork.get(path)
+            icon = poster_icon(image, media_type) if image else placeholders[media_type]
+            card = QListWidgetItem(icon, label)
+            card.setData(Qt.ItemDataRole.UserRole, item)
+            tooltip = f"{label} · {kind}"
+            card.setData(Qt.ItemDataRole.AccessibleTextRole, tooltip.replace("\n", " · "))
+            card.setToolTip(escape(tooltip).replace("\n", "<br>"))
+            view.addItem(card)
+            self.queue_artwork(path)
+
+    def queue_artwork(self, path):
+        if path and path not in self.artwork and path not in self.artwork_jobs:
+            self.artwork_jobs[path] = self.artwork_executor.submit(
+                request, "https://image.tmdb.org/t/p/w185" + path, binary=True,
+            )
+            self.artwork_timer.start()
+        return self.artwork.get(path)
+
+    def update_artwork(self):
+        updated = set()
+        for path, future in list(self.artwork_jobs.items()):
+            if not future.done():
+                continue
+            del self.artwork_jobs[path]
+            image = QPixmap()
+            try:
+                if image.loadFromData(future.result()):
+                    self.artwork[path] = image
+                    updated.add(path)
+            except ServiceError:
+                continue
+        for view in (self.results, self.recommendations, *self.shelves):
+            for row in range(view.count()):
+                card = view.item(row)
+                item = card.data(Qt.ItemDataRole.UserRole)
+                path = poster_path(item)
+                if path in updated:
+                    card.setIcon(poster_icon(self.artwork[path], item["media_type"]))
+        for row in range(self.cast_view.count()):
+            card = self.cast_view.item(row)
+            path = card.data(Qt.ItemDataRole.UserRole)
+            if path in updated:
+                card.setIcon(portrait_icon(self.artwork[path]))
+        self.series_page.update_stills(updated, self.artwork)
+        if self.detail_item and poster_path(self.detail_item) in updated:
+            self.show_poster(self.detail_item)
+        while len(self.artwork) > 100:
+            self.artwork.pop(next(iter(self.artwork)))
+        if not self.artwork_jobs:
+            self.artwork_timer.stop()
+
+    def show_poster(self, item):
+        page = self.movie_page if item["media_type"] == "movie" else self.series_page
+        page.set_poster(self.queue_artwork(poster_path(item)))
+
+    def back_to_catalog(self):
+        self.pages.setCurrentWidget(self.return_page)
+        self.status.clear()
+
+    def show_title(self, card):
+        if self.timer.isActive():
             return
-        item = self.items[index]
-        original = item.get("original_title") or item.get("original_name")
-        overview = item.get("overview") or "Sin sinopsis disponible."
-        self.summary.setText(f"{original}\n\n{overview}" if original and original != title(item) else overview)
+        current_page = self.pages.currentWidget()
+        if current_page not in (self.series_page, self.movie_page):
+            self.return_page = current_page
+        self.status.clear()
+        item = card.data(Qt.ItemDataRole.UserRole)
+        page = self.movie_page if item["media_type"] == "movie" else self.series_page
+        if current_page == page and self.detail_item["id"] == item["id"]:
+            return
+        self.detail_item = item
+        self.open_detail(item, page)
+
+    def open_detail(self, item, page):
+        page.set_backdrop(b"")
+        page.show_media(item)
+        self.show_poster(item)
+        movie = item["media_type"] == "movie"
+        if movie:
+            self.cast_view.clear()
+            self.recommendations.clear()
+            self.cast_section.hide()
+            self.recommendations_section.hide()
+        else:
+            self.series_page.reset_seasons()
+        self.pages.setCurrentWidget(page)
+        page.verticalScrollBar().setValue(0)
         token = self.preferences.catalog_token
 
         def load():
-            seasons = []
-            if item["media_type"] == "tv":
-                seasons = Catalog(token).get(f"tv/{item['id']}")["seasons"]
-            poster = item.get("poster_path") or ""
-            if re.fullmatch(r"/[\w.-]+", poster):
+            details = Catalog(token).get(
+                f"{item['media_type']}/{item['id']}",
+                append_to_response="credits,recommendations,videos" if movie else "videos",
+            )
+            path = image_path(details.get("backdrop_path") or item.get("backdrop_path"))
+            backdrop = b""
+            if path:
                 try:
-                    return seasons, request("https://image.tmdb.org/t/p/w185" + poster, binary=True)
+                    backdrop = request("https://image.tmdb.org/t/p/w1280" + path, binary=True)
                 except ServiceError:
                     pass
-            return seasons, b""
+            return {**item, **details}, backdrop
 
-        self.run("Cargando ficha…", load, self.show_details)
+        self.run("Cargando ficha de TMDB…", load, lambda result: self.show_detail(result, page))
 
-    def show_details(self, details):
-        seasons, image = details
-        poster = QPixmap()
-        if image and poster.loadFromData(image):
-            self.poster.setPixmap(poster.scaledToHeight(220, Qt.TransformationMode.SmoothTransformation))
-        if seasons:
-            self.season.show()
-            self.episode.show()
-            self.season.blockSignals(True)
-            self.season.addItem("Selecciona una temporada")
-            for season in seasons:
-                self.season.addItem(season["name"], season["season_number"])
-            self.season.blockSignals(False)
-
-    def load_episodes(self):
-        self.episode.clear()
-        season = self.season.currentData()
-        index = self.results.currentRow()
-        if season is None or index < 0:
+    def show_detail(self, result, page):
+        item, backdrop = result
+        self.detail_item = item
+        page.show_media(item)
+        page.set_backdrop(backdrop)
+        self.show_poster(item)
+        if page == self.series_page:
+            self.series_page.show_seasons(item.get("seasons", []))
             return
-        series_id = self.items[index]["id"]
+        cast = item.get("credits", {}).get("cast", [])[:18]
+        for person in cast:
+            path = image_path(person.get("profile_path"))
+            label = "\n".join(filter(None, (person["name"], person.get("character"))))
+            card = QListWidgetItem(portrait_icon(self.artwork.get(path)), label)
+            card.setData(Qt.ItemDataRole.UserRole, path)
+            card.setToolTip(escape(label).replace("\n", "<br>"))
+            self.cast_view.addItem(card)
+            self.queue_artwork(path)
+        recommendations = [
+            {**candidate, "media_type": "movie"}
+            for candidate in item.get("recommendations", {}).get("results", [])
+            if candidate["id"] != item["id"]
+        ]
+        self.fill_cards(self.recommendations, recommendations)
+        self.cast_section.setVisible(bool(cast))
+        self.recommendations_section.setVisible(bool(recommendations))
+
+    def load_episodes(self, season):
+        series_id = self.detail_item["id"]
         token = self.preferences.catalog_token
         self.run(
             "Cargando episodios…",
             lambda: Catalog(token).get(f"tv/{series_id}/season/{season}")["episodes"],
-            self.show_episodes,
+            lambda episodes: self.series_page.show_episodes(season, episodes),
         )
 
-    def show_episodes(self, episodes):
-        self.episode.addItem("Selecciona un episodio")
-        for episode in episodes:
-            number = episode["episode_number"]
-            self.episode.addItem(f"{number}. {episode['name']}", number)
-
-    def update_download_button(self):
-        index = self.results.currentRow()
-        self.download_button.setEnabled(index >= 0 and (
-            self.items[index]["media_type"] == "movie" or self.episode.currentData() is not None
-        ))
-
-    def find_download(self):
-        item = self.items[self.results.currentRow()]
-        episode = None
-        if item["media_type"] == "tv":
-            episode = self.season.currentData(), self.episode.currentData()
+    def find_download(self, episode=None):
+        item = self.detail_item
+        if item is None or (item["media_type"] == "tv" and episode is None):
+            return
         preferences = self.preferences
         if not preferences.mule_password:
-            self.status.setText("Configura la contraseña de amuleapi en Opciones.")
+            self.status.setText("Configura la contraseña de amuleapi en Ajustes.")
             return
 
         def find():
@@ -271,6 +732,8 @@ class Window(QWidget):
             event.ignore()
             return
         self.executor.shutdown(wait=False)
+        self.artwork_timer.stop()
+        self.artwork_executor.shutdown(wait=False, cancel_futures=True)
         super().closeEvent(event)
 
 

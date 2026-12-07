@@ -14,17 +14,27 @@ python -m venv .venv
 
 1. Obtén el **token de lectura de la API** en la configuración de tu cuenta de [TMDB](https://developer.themoviedb.org/docs/authentication-application).
 2. Usa [aMule 3.1.0 o posterior con amuleapi](https://amule-org.github.io/docs/manual/interfaces/amuleapi). Activa las conexiones externas y configura el acceso del servicio al núcleo de aMule. Define una contraseña de administrador para el servicio web e inicia aMule y amuleapi. Conecta aMule a eD2k o Kad antes de buscar.
-3. En MuleHub, abre **Opciones**, introduce el token de lectura y la contraseña de administrador de **amuleapi**, y pulsa **Guardar**. La URL local predeterminada es `http://127.0.0.1:4713`. Para una instalación remota, indica la URL HTTPS del servicio.
+3. En MuleHub, abre **Ajustes**, introduce el token de lectura y la contraseña de administrador de **amuleapi**, y pulsa **Guardar**. La URL local predeterminada es `http://127.0.0.1:4713`. Para una instalación remota, indica la URL HTTPS del servicio.
 
-## Opciones
+## Ajustes
 
-En **Opciones** puedes guardar la URL, la red de aMule, el idioma y la resolución preferidos y el modo de descarga. Windows conserva los ajustes por usuario y el Administrador de credenciales guarda el token de TMDB y la contraseña de amuleapi. Para quitar una credencial guardada, borra su campo y pulsa **Guardar**.
+En **Ajustes** puedes guardar la URL, la red de aMule, el idioma y la resolución preferidos y el modo de descarga. Windows conserva los ajustes por usuario y el Administrador de credenciales guarda el token de TMDB y la contraseña de amuleapi. Para quitar una credencial guardada, borra su campo y pulsa **Guardar**.
 
 Cuando un campo está vacío, MuleHub usa `TMDB_READ_TOKEN`, `AMULE_PASSWORD` o `AMULE_URL` del entorno, si están definidas. Los valores del entorno se usan durante la sesión.
 
 ## Buscar y descargar
 
-Busca un título, elige una ficha y, si es una serie, elige temporada y episodio. Pulsa **Buscar archivo en aMule**. El modo `global` usa eD2k y `kad` usa Kad. El modo `all` requiere que el núcleo admita la búsqueda combinada.
+**Descubrir** reúne las tendencias semanales de TMDB, películas populares, series populares, películas de acción y series de comedia. Las secciones **Películas** y **Series** incluyen carruseles por género y acotan la búsqueda por título. Usa las flechas de cada carrusel para ver más pósteres. Selecciona un póster para abrir la ficha y pulsa **Volver al catálogo** para regresar al mismo carrusel o a los resultados de búsqueda.
+
+Al estrechar la ventana, el menú lateral se reduce a iconos, las tarjetas se reducen y la ficha coloca el póster encima de la información. Los carruseles conservan el desplazamiento horizontal y la ficha se puede recorrer verticalmente.
+
+**Solicitudes** muestra las descargas que aMule tiene en cola, con su estado y progreso. Pulsa **Actualizar** para volver a consultar aMule.
+
+La ficha de película reúne la imagen panorámica, el póster, el resumen, el reparto y las recomendaciones, según los datos disponibles en TMDB. Desde la cabecera puedes buscar el archivo en aMule y abrir el tráiler en el navegador cuando esté disponible.
+
+La ficha de serie muestra la panorámica, el póster y el resumen. Abre una temporada para consultar sus episodios, ordenados de más reciente a más antiguo. Cada episodio incluye la fecha, la sinopsis y una imagen cuando TMDB proporciona esos datos. Pulsa **Buscar en aMule** en el episodio que te interese.
+
+El modo `global` usa eD2k y `kad` usa Kad. El modo `all` requiere que el núcleo admita la búsqueda combinada.
 
 MuleHub busca usando los títulos traducido y original cuando se distinguen. Para una película con año conocido, exige el título seguido del año en el nombre del archivo. Para una serie, busca primero por título y episodio. Si esa consulta no encuentra candidatos con fuentes completas, amplía la búsqueda al título y comprueba el episodio en los nombres recibidos. Reconoce formatos como `S01E02`, `1x02`, `T01C02` y `Temporada 1 Episodio 2`, incluso si hay un año o una etiqueta de idioma entre el título y el episodio. También comprueba los nombres alternativos agrupados por aMule.
 

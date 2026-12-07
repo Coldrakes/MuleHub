@@ -1,0 +1,94 @@
+QWidget {
+    background: #10141e;
+    color: #eef2fb;
+    font-family: "Segoe UI";
+    font-size: 13px;
+}
+QWidget#sidebar { background: #192231; border-right: 1px solid #293749; }
+QLabel#brand { font-size: 25px; font-weight: 750; color: #8cf0cd; background: transparent; padding-left: 4px; }
+QLabel#avatar { background: #233242; border: 1px solid #3a5261; border-radius: 19px; }
+QLabel#sectionTitle { font-size: 22px; font-weight: 700; }
+QLabel#muted { color: #a7b3c9; }
+QLabel#attribution { color: #a7b3c9; font-size: 11px; }
+QPushButton, QLineEdit, QComboBox {
+    border: 1px solid #37445d;
+    border-radius: 7px;
+    background: #202a3c;
+    padding: 8px 12px;
+}
+QPushButton:hover, QComboBox:hover { background: #2a3851; }
+QPushButton:focus, QLineEdit:focus, QComboBox:focus { border-color: #8cf0cd; }
+QPushButton:disabled { color: #a7b3c9; background: #182133; }
+QPushButton#primary {
+    background: #8cf0cd;
+    color: #10251e;
+    border-color: #8cf0cd;
+    font-weight: 700;
+}
+QPushButton#primary:hover { background: #aff7df; }
+QPushButton#primary:disabled { color: #a7b3c9; background: #202a3c; border-color: #37445d; }
+QPushButton#nav { background: transparent; border-color: transparent; text-align: left; padding: 8px; }
+QPushButton#nav[compact="true"] { text-align: center; padding: 6px 0; }
+QPushButton#nav:hover { background: #202a3c; }
+QPushButton#nav:checked { color: #a1f2d5; background: #19372f; border-color: #397261; }
+QPushButton#nav:focus { border-color: #8cf0cd; }
+QLineEdit#catalogQuery { border-radius: 17px; background: #141d2b; }
+QPushButton#searchButton { border-radius: 17px; padding: 7px 9px; }
+QPushButton#carouselArrow { padding: 1px 12px; font-size: 19px; }
+QListWidget {
+    background: #10141e;
+    border: 0;
+    outline: 0;
+}
+QListWidget::item {
+    background: #141b29;
+    border: 2px solid transparent;
+    border-radius: 10px;
+    padding: 4px;
+}
+QListWidget::item:hover { background: #243049; }
+QListWidget::item:selected {
+    background: #263a48;
+    border-color: #8cf0cd;
+    color: #ffffff;
+}
+QScrollArea#catalogScroll { border: 0; }
+QScrollArea#mediaPage { border: 0; }
+QWidget#movieHero QLabel { background: transparent; }
+QWidget#movieHero QLabel#moviePoster {
+    background: #1b2535;
+    border-radius: 8px;
+    color: #b6c4d6;
+}
+QLabel#movieTitle { font-size: 34px; font-weight: 750; }
+QLabel#movieMeta { color: #d3e2ef; font-weight: 600; }
+QLabel#movieOverview { font-size: 15px; color: #e0e8f4; }
+QLabel#movieFacts { color: #a7b3c9; }
+QPushButton#seasonToggle {
+    text-align: left;
+    background: #1d283a;
+    border-color: #35465b;
+    font-weight: 600;
+    padding: 11px 13px;
+}
+QPushButton#seasonToggle:checked, QPushButton#seasonToggle:hover {
+    background: #25384a;
+    border-color: #48736e;
+}
+QWidget#episodeCard { background: #161f2e; border: 1px solid #293749; border-radius: 8px; }
+QWidget#episodeText, QWidget#episodeCard QLabel { background: transparent; }
+QLabel#episodeTitle { font-size: 16px; font-weight: 700; }
+QLabel#episodeOverview { color: #cad7e9; }
+QScrollBar:vertical {
+    background: #192132;
+    width: 10px;
+    margin: 3px 1px;
+}
+QScrollBar::handle:vertical {
+    background: #566884;
+    border-radius: 4px;
+    min-height: 28px;
+}
+QScrollBar::handle:vertical:hover { background: #8296b5; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }

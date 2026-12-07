@@ -90,7 +90,7 @@ class PreferenceStore:
 class OptionsDialog(QDialog):
     def __init__(self, parent, preferences, store):
         super().__init__(parent)
-        self.setWindowTitle("Opciones de MuleHub")
+        self.setWindowTitle("Ajustes de MuleHub")
         self.setMinimumWidth(470)
         self.preferences = preferences
         self.store = store
@@ -141,7 +141,7 @@ class OptionsDialog(QDialog):
             validate_mule_url(preferences.mule_url)
             self.store.save(preferences, self.preferences)
         except ServiceError as error:
-            QMessageBox.warning(self, "Opciones de MuleHub", str(error))
+            QMessageBox.warning(self, "Ajustes de MuleHub", str(error))
             return
         self.preferences = preferences
         self.accept()
