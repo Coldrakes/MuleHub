@@ -11,10 +11,10 @@ from PySide6.QtWidgets import (
 )
 
 from preferences import OptionsDialog, PreferenceStore
-from services import Catalog, Mule, ServiceError, ranked_results, request, title, titles, year
+from services import Catalog, Mule, ServiceError, request, title, year
 
 
-VERSION = "0.0.2-alpha"
+VERSION = "0.0.3-alpha"
 
 
 class Window(QWidget):
@@ -225,19 +225,12 @@ class Window(QWidget):
         def find():
             mule = Mule(preferences.mule_url, preferences.mule_password)
             marker = f"S{episode[0]:02}E{episode[1]:02}" if episode else year(item)
-            rows = {}
-            for variant in titles(item):
-                # El filtro local verifica el año o episodio con el nombre del archivo.
-                query = f"{variant} {marker}".strip() if episode is None else variant
-                for row in mule.search(query, preferences.network):
-                    key = row["hash"].lower()
-                    existing = rows.get(key)
-                    if not existing or row["sources"]["total"] > existing["sources"]["total"]:
-                        rows[key] = row
-            ranked = ranked_results(rows.values(), item, episode, preferences.language, preferences.resolution)
+            ranked = mule.find_media(
+                item, episode, preferences.network, preferences.language, preferences.resolution,
+            )
             return mule, ranked, marker
 
-        self.run("Buscando archivos en aMule. La búsqueda puede tardar hasta dos minutos…", find, self.confirm_download)
+        self.run("Buscando archivos en aMule. La búsqueda puede tardar unos minutos…", find, self.confirm_download)
 
     def confirm_download(self, result):
         mule, rows, marker = result
@@ -245,7 +238,7 @@ class Window(QWidget):
             self.status.setText(f"No hay archivos que coincidan con la ficha {marker}.".strip())
             return
         if self.preferences.auto_download and marker and rows[0]["sources"]["complete"] > 0:
-            self.enqueue(mule, rows[0]["hash"])
+            self.enqueue(mule, rows[0])
             return
         dialog = QMessageBox(self)
         dialog.setTextFormat(Qt.TextFormat.PlainText)
@@ -257,7 +250,7 @@ class Window(QWidget):
             size = row["size_bytes"] / 1024**2
             choices.addItem(
                 f"{row['name']} · {size:.0f} MiB · {sources['complete']}/{sources['total']} fuentes completas",
-                row["hash"],
+                row,
             )
         dialog.layout().addWidget(choices, dialog.layout().rowCount(), 0, 1, -1)
         dialog.setStandardButtons(QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel)
@@ -265,10 +258,10 @@ class Window(QWidget):
         if dialog.exec() == QMessageBox.StandardButton.Ok:
             self.enqueue(mule, choices.currentData())
 
-    def enqueue(self, mule, file_hash):
+    def enqueue(self, mule, row):
         self.run(
             "Enviando el archivo a aMule…",
-            lambda: mule.download(file_hash),
+            lambda: mule.download(row["hash"], row.get("ecid")),
             lambda _: self.status.setText("aMule aceptó el archivo en la cola de descargas."),
         )
 

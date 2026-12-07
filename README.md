@@ -26,7 +26,9 @@ Cuando un campo está vacío, MuleHub usa `TMDB_READ_TOKEN`, `AMULE_PASSWORD` o 
 
 Busca un título, elige una ficha y, si es una serie, elige temporada y episodio. Pulsa **Buscar archivo en aMule**. El modo `global` usa eD2k y `kad` usa Kad. El modo `all` requiere que el núcleo admita la búsqueda combinada.
 
-MuleHub busca usando los títulos traducido y original cuando se distinguen. Para una película con año conocido, exige el título seguido del año en el nombre del archivo. Para una serie, exige un marcador de episodio como `S02E03` o `2x03` después del título. Prioriza archivos con alguna fuente completa, luego el idioma y la resolución preferidos y, por último, el número de fuentes completas y totales. El idioma y la resolución se estiman a partir del nombre.
+MuleHub busca usando los títulos traducido y original cuando se distinguen. Para una película con año conocido, exige el título seguido del año en el nombre del archivo. Para una serie, busca primero por título y episodio. Si esa consulta no encuentra candidatos con fuentes completas, amplía la búsqueda al título y comprueba el episodio en los nombres recibidos. Reconoce formatos como `S01E02`, `1x02`, `T01C02` y `Temporada 1 Episodio 2`, incluso si hay un año o una etiqueta de idioma entre el título y el episodio. También comprueba los nombres alternativos agrupados por aMule.
+
+Prioriza archivos con alguna fuente completa, luego el idioma y la resolución preferidos y, por último, el número de fuentes completas y totales. El idioma y la resolución se estiman a partir del nombre.
 
 Por defecto, puedes revisar hasta cinco candidatos antes de confirmar. Si activas la descarga automática, MuleHub envía el primer candidato con coincidencia de año o episodio y al menos una fuente completa. aMule gestiona la transferencia y guarda el archivo en su carpeta de descargas.
 

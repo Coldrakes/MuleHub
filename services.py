@@ -73,11 +73,45 @@ def titles(item):
     return list(dict.fromkeys(normalize(name) for name in (title(item), original) if name))
 
 
+EPISODE_MARKER = re.compile(
+    r"\b(?:s(?:eason)?|t(?:emporada)?)\s*(\d{1,2})\s*"
+    r"(?:episodes?|episodios?|cap(?:itulo)?s?|[ecx])\s*(\d{1,3})\b"
+    r"|\b(\d{1,2})\s*x\s*(\d{1,3})\b"
+)
+
+
+def episode_queries(variant, episode):
+    season, number = episode
+    markers = dict.fromkeys((
+        f"s{season:02}e{number:02}", f"s{season}e{number}",
+        f"{season}x{number:02}", f"{season}x{number}",
+        f"t{season:02}e{number:02}", f"t{season:02}c{number:02}",
+    ))
+    return f"{variant} AND ({' OR '.join(markers)})", variant
+
+
+def matches_episode(suffix, episode):
+    marker = EPISODE_MARKER.search(suffix)
+    if marker is None:
+        return False
+    identifiers = marker.groups()[:2] if marker[1] else marker.groups()[2:]
+    return tuple(map(int, identifiers)) == episode
+
+
+def advertised_names(rows):
+    for row in rows:
+        yield row
+        for alternate in row.get("alternate_names", []):
+            yield {
+                **row, "name": alternate["name"], "ecid": alternate["ecid"],
+            }
+
+
 def ranked_results(rows, item, episode=None, language="", resolution="1080p"):
     candidates = []
     title_variants = titles(item)
     video_extensions = {".mkv", ".mp4", ".avi", ".mov", ".webm", ".m4v", ".wmv"}
-    for row in rows:
+    for row in advertised_names(rows):
         name = row["name"]
         stem = normalize(PurePath(name).stem)
         if (
@@ -89,13 +123,14 @@ def ranked_results(rows, item, episode=None, language="", resolution="1080p"):
         ):
             continue
         matches = [variant for variant in title_variants if stem == variant or stem.startswith(variant + " ")]
+        if not matches and episode is not None:
+            stem = normalize(re.sub(r"^(?:\[[^\]]+\]\s*)+", "", PurePath(name).stem))
+            matches = [variant for variant in title_variants if stem.startswith(variant + " ")]
         if not matches:
             continue
         suffix = stem[len(max(matches, key=len)):].strip()
         if episode is not None:
-            season, number = episode
-            marker = rf"(?:s0*{season}\s*e0*{number}|0*{season}\s*x\s*0*{number})"
-            if not re.match(rf"^{marker}(?!\w)", suffix):
+            if not matches_episode(suffix, episode):
                 continue
         elif year(item) and suffix.split()[:1] != [year(item)]:
             continue
@@ -112,7 +147,10 @@ def ranked_results(rows, item, episode=None, language="", resolution="1080p"):
         )
         candidates.append((score, row))
     candidates.sort(key=lambda candidate: candidate[0], reverse=True)
-    return [row for _, row in candidates]
+    unique = {}
+    for _, row in candidates:
+        unique.setdefault(row["hash"].lower(), row)
+    return list(unique.values())
 
 
 def validate_mule_url(url):
@@ -165,7 +203,24 @@ class Mule:
             results.extend(page)
         return results
 
-    def download(self, file_hash):
+    def find_media(self, item, episode, network, language, resolution):
+        variants = titles(item)
+        if episode is None:
+            queries = [(f"{variant} {year(item)}".strip(),) for variant in variants]
+        else:
+            queries = [episode_queries(variant, episode) for variant in variants]
+        rows = []
+        ranked = []
+        for batch in zip(*queries):
+            for query in batch:
+                rows.extend(self.search(query, network))
+            ranked = ranked_results(rows, item, episode, language, resolution)
+            if ranked and ranked[0]["sources"]["complete"] > 0:
+                break
+        return ranked
+
+    def download(self, file_hash, ecid=None):
         if not re.fullmatch(r"[a-fA-F0-9]{32}", file_hash):
             raise ServiceError("El identificador del archivo no es válido.")
-        self.call(f"search/results/{file_hash}/download", {})
+        body = {"ecid": ecid} if ecid is not None else {}
+        self.call(f"search/results/{file_hash}/download", body)
