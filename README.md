@@ -30,6 +30,14 @@ Al estrechar la ventana, el menú lateral se reduce a iconos, las tarjetas se re
 
 **Solicitudes** muestra las descargas que aMule tiene en cola, con su estado y progreso. Pulsa **Actualizar** para volver a consultar aMule.
 
+## Biblioteca local
+
+En **Ajustes → Biblioteca local**, escribe una ruta o selecciónala con **Examinar…** y guarda. Abre **Biblioteca** en el menú lateral para escanear la carpeta y sus subcarpetas. Pulsa **Escanear** después de añadir archivos.
+
+MuleHub deduce títulos, años y episodios a partir de los nombres. Por ejemplo, reconoce `Películas/Alien (1979).mkv`, `Series/Friends/Friends.S01E02.mkv` y `Series/Friends/Temporada 1/02 - El del sonograma.mkv`. Los episodios se agrupan por serie y temporada. **Por revisar** reúne archivos de vídeo cuyo título o episodio no se ha podido deducir. La carpeta se guarda entre sesiones. El escaneo lee los nombres y los mantiene en el equipo, sin subir archivos a TMDB ni modificar la biblioteca.
+
+El catálogo y las fichas muestran **Descargada** si una película coincide con un archivo local por título y, cuando se conoce en ambos lados, por año. Una serie local figura como **Completa** si tienes todos sus episodios emitidos en temporadas regulares, o **Incompleta** si falta alguno. Los especiales, episodios futuros y episodios sin fecha de emisión quedan fuera del cálculo. Para una serie local que todavía aparece como **Sin comprobar**, selecciona su nombre en **Biblioteca** y pulsa **Comprobar serie** para consultar su título en TMDB.
+
 La ficha de película reúne la imagen panorámica, el póster, el resumen, el reparto y las recomendaciones, según los datos disponibles en TMDB. Desde la cabecera puedes buscar el archivo en aMule y abrir el tráiler en el navegador cuando esté disponible.
 
 La ficha de serie muestra la panorámica, el póster y el resumen. Abre una temporada para consultar sus episodios, ordenados de más reciente a más antiguo. Cada episodio incluye la fecha, la sinopsis y una imagen cuando TMDB proporciona esos datos. Pulsa **Buscar en aMule** en el episodio que te interese.

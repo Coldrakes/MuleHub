@@ -12,6 +12,9 @@ class ServiceError(Exception):
     pass
 
 
+VIDEO_EXTENSIONS = {".mkv", ".mp4", ".avi", ".mov", ".webm", ".m4v", ".wmv"}
+
+
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -135,12 +138,11 @@ def advertised_names(rows):
 def ranked_results(rows, item, episode=None, language="", resolution="1080p"):
     candidates = []
     title_variants = titles(item)
-    video_extensions = {".mkv", ".mp4", ".avi", ".mov", ".webm", ".m4v", ".wmv"}
     for row in advertised_names(rows):
         name = row["name"]
         stem = normalize(PurePath(name).stem)
         if (
-            PurePath(name).suffix.lower() not in video_extensions
+            PurePath(name).suffix.lower() not in VIDEO_EXTENSIONS
             or not re.fullmatch(r"[a-fA-F0-9]{32}", row["hash"])
             or row.get("already_downloaded")
             or row["size_bytes"] < 20 * 1024**2

@@ -40,6 +40,9 @@ QListWidget {
     border: 0;
     outline: 0;
 }
+QTreeWidget { background: #141b29; border: 1px solid #293749; border-radius: 8px; }
+QTreeWidget::item { min-height: 28px; }
+QTreeWidget::item:selected { background: #263a48; }
 QListWidget::item {
     background: #141b29;
     border: 2px solid transparent;

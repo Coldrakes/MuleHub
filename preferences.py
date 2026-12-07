@@ -6,7 +6,8 @@ from keyring.backends.Windows import WinVaultKeyring, pywintypes
 from keyring.errors import KeyringError
 from PySide6.QtCore import QSettings
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QLineEdit, QMessageBox,
+    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout,
+    QLineEdit, QMessageBox, QPushButton,
 )
 
 from services import ServiceError, validate_mule_url
@@ -26,6 +27,7 @@ class Preferences:
     language: str = ""
     resolution: str = RESOLUTIONS[0]
     auto_download: bool = False
+    library_directory: str = ""
 
     @property
     def catalog_token(self):
@@ -70,6 +72,7 @@ class PreferenceStore:
             language=self.settings.value("language", "", type=str),
             resolution=resolution if resolution in RESOLUTIONS else RESOLUTIONS[0],
             auto_download=self.settings.value("auto_download", False, type=bool),
+            library_directory=self.settings.value("library_directory", "", type=str),
         ), warning
 
     def save(self, preferences, previous):
@@ -80,7 +83,7 @@ class PreferenceStore:
                 self.vault.set_password(self.service, self.account, data)
             except (KeyringError, OSError, pywintypes.error, ValueError):
                 raise ServiceError("No se pudieron guardar las credenciales en Windows.") from None
-        for key in ("url", "network", "language", "resolution", "auto_download"):
+        for key in ("url", "network", "language", "resolution", "auto_download", "library_directory"):
             self.settings.setValue(key, getattr(preferences, key))
         self.settings.sync()
         if self.settings.status() != QSettings.Status.NoError:
@@ -112,6 +115,13 @@ class OptionsDialog(QDialog):
         self.resolution.setCurrentText(preferences.resolution)
         self.auto_download = QCheckBox("Añadir automáticamente si hay fuentes completas")
         self.auto_download.setChecked(preferences.auto_download)
+        self.library_directory = QLineEdit(preferences.library_directory)
+        self.library_directory.setPlaceholderText("Carpeta de películas y series")
+        choose_directory = QPushButton("Examinar…")
+        choose_directory.clicked.connect(self.choose_library_directory)
+        directory_row = QHBoxLayout()
+        directory_row.addWidget(self.library_directory, 1)
+        directory_row.addWidget(choose_directory)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         buttons.button(QDialogButtonBox.StandardButton.Save).setText("Guardar")
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Cancelar")
@@ -125,7 +135,13 @@ class OptionsDialog(QDialog):
             ("Descarga", self.auto_download),
         ):
             layout.addRow(label, field)
+        layout.addRow("Biblioteca local", directory_row)
         layout.addRow(buttons)
+
+    def choose_library_directory(self):
+        directory = QFileDialog.getExistingDirectory(self, "Elegir carpeta de biblioteca", self.library_directory.text())
+        if directory:
+            self.library_directory.setText(directory)
 
     def save(self):
         preferences = Preferences(
@@ -136,6 +152,7 @@ class OptionsDialog(QDialog):
             language=self.language.text().strip(),
             resolution=self.resolution.currentText(),
             auto_download=self.auto_download.isChecked(),
+            library_directory=self.library_directory.text().strip(),
         )
         try:
             validate_mule_url(preferences.mule_url)

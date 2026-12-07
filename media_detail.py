@@ -90,6 +90,9 @@ class MediaPage(QScrollArea):
         self.movie_meta = self.text("movieMeta")
         hero_text.addWidget(self.heading)
         hero_text.addWidget(self.movie_meta)
+        self.availability = self.text("movieMeta")
+        self.availability.hide()
+        hero_text.addWidget(self.availability)
         self.download_button = QPushButton("Buscar en aMule")
         self.download_button.setObjectName("primary")
         if download is not None:
@@ -165,6 +168,10 @@ class MediaPage(QScrollArea):
         if data:
             self.hero.backdrop.loadFromData(data)
         self.hero.update()
+
+    def set_availability(self, state):
+        self.availability.setText(state)
+        self.availability.setVisible(bool(state))
 
     def show_media(self, item):
         self.heading.setText(title(item))
