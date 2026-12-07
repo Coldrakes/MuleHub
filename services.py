@@ -1,0 +1,162 @@
+import json
+import re
+import time
+import unicodedata
+from pathlib import PurePath
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+
+class ServiceError(Exception):
+    pass
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def request(url, token="", body=None, method=None, binary=False):
+    headers = {"Accept": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    payload = json.dumps(body).encode() if body is not None else None
+    try:
+        with build_opener(NoRedirect()).open(
+            Request(url, payload, headers, method=method), timeout=12
+        ) as response:
+            data = response.read()
+            return data if binary else json.loads(data) if data else None
+    except HTTPError as error:
+        raise ServiceError(f"{urlsplit(url).hostname} respondió HTTP {error.code}.") from None
+    except (URLError, TimeoutError, OSError):
+        raise ServiceError(f"No se pudo conectar con {urlsplit(url).hostname}.") from None
+    except ValueError:
+        raise ServiceError("El servicio devolvió una respuesta inválida.") from None
+
+
+class Catalog:
+    def __init__(self, token):
+        if not token:
+            raise ServiceError("Introduce el token de lectura de TMDB.")
+        self.token = token
+
+    def get(self, path, **params):
+        query = urlencode({"language": "es-ES", **params})
+        return request(f"https://api.themoviedb.org/3/{path}?{query}", self.token)
+
+    def search(self, query):
+        results = self.get("search/multi", query=query)["results"]
+        return [item for item in results if item["media_type"] in {"movie", "tv"}]
+
+
+def normalize(value):
+    value = unicodedata.normalize("NFKD", value.casefold())
+    return " ".join(re.findall(r"[^\W_]+", "".join(
+        char for char in value if not unicodedata.combining(char)
+    )))
+
+
+def title(item):
+    return item.get("title") or item["name"]
+
+
+def year(item):
+    return (item.get("release_date") or item.get("first_air_date") or "")[:4]
+
+
+def titles(item):
+    original = item.get("original_title") or item.get("original_name")
+    return list(dict.fromkeys(normalize(name) for name in (title(item), original) if name))
+
+
+def ranked_results(rows, item, episode=None, language="", resolution="1080p"):
+    candidates = []
+    title_variants = titles(item)
+    video_extensions = {".mkv", ".mp4", ".avi", ".mov", ".webm", ".m4v", ".wmv"}
+    for row in rows:
+        name = row["name"]
+        stem = normalize(PurePath(name).stem)
+        if (
+            PurePath(name).suffix.lower() not in video_extensions
+            or not re.fullmatch(r"[a-fA-F0-9]{32}", row["hash"])
+            or row.get("already_downloaded")
+            or row["size_bytes"] < 20 * 1024**2
+            or {"sample", "trailer", "teaser"} & set(stem.split())
+        ):
+            continue
+        matches = [variant for variant in title_variants if stem == variant or stem.startswith(variant + " ")]
+        if not matches:
+            continue
+        suffix = stem[len(max(matches, key=len)):].strip()
+        if episode is not None:
+            season, number = episode
+            marker = rf"(?:s0*{season}\s*e0*{number}|0*{season}\s*x\s*0*{number})"
+            if not re.match(rf"^{marker}(?!\w)", suffix):
+                continue
+        elif year(item) and suffix.split()[:1] != [year(item)]:
+            continue
+        sources = row["sources"]
+        if sources["total"] < 1:
+            continue
+        language_match = bool(language and f" {normalize(language)} " in f" {stem} ")
+        score = (
+            sources["complete"] > 0,
+            language_match,
+            resolution in stem.split(),
+            sources["complete"],
+            sources["total"],
+        )
+        candidates.append((score, row))
+    candidates.sort(key=lambda candidate: candidate[0], reverse=True)
+    return [row for _, row in candidates]
+
+
+class Mule:
+    def __init__(self, url, password):
+        parsed = urlsplit(url)
+        local = parsed.hostname in {"localhost", "127.0.0.1", "::1"}
+        if (
+            not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment
+            or not (parsed.scheme == "https" or (parsed.scheme == "http" and local))
+        ):
+            raise ServiceError("Usa una URL HTTPS o la dirección HTTP local de aMule.")
+        if not password:
+            raise ServiceError("Introduce la contraseña de administrador de amuleapi.")
+        self.base = url.rstrip("/") + "/api/v1/"
+        session = request(self.base + "auth/login?include_token=true", body={"password": password})
+        if session.get("role") != "admin" or not session.get("token"):
+            raise ServiceError("La cuenta de aMule debe tener permiso para añadir descargas.")
+        self.token = session["token"]
+
+    def call(self, path, body=None, method=None):
+        return request(self.base + path, self.token, body, method)
+
+    def search(self, query, network):
+        started = self.call("search", {"query": query, "type": network, "file_type": "video"})
+        path = f"search/{int(started['search_id'])}"
+        deadline = time.monotonic() + 50
+        while True:
+            snapshot = self.call(path + "/results?limit=500")
+            if snapshot["progress"]["state"] != "running":
+                break
+            if time.monotonic() >= deadline:
+                self.call(path + "/stop", method="POST")
+                snapshot = self.call(path + "/results?limit=500")
+                break
+            time.sleep(2)
+        results = snapshot["results"]
+        while results and len(results) < snapshot.get("total", len(results)):
+            page = self.call(f"{path}/results?limit=500&offset={len(results)}")["results"]
+            if not page:
+                break
+            results.extend(page)
+        return results
+
+    def download(self, file_hash):
+        if not re.fullmatch(r"[a-fA-F0-9]{32}", file_hash):
+            raise ServiceError("El identificador del archivo no es válido.")
+        self.call(f"search/results/{file_hash}/download", {})

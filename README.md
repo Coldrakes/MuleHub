@@ -1,0 +1,31 @@
+# MuleHub
+
+Aplicación de escritorio para Windows que consulta películas y series en TMDB y envía el archivo elegido a la cola de descargas de aMule.
+
+## Puesta en marcha
+
+En PowerShell, desde la raíz del proyecto y con Python 3.10 o posterior:
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe app.py
+```
+
+1. Obtén el **token de lectura de la API** en la configuración de tu cuenta de [TMDB](https://developer.themoviedb.org/docs/authentication-application).
+2. Usa [aMule 3.1.0 o posterior con amuleapi](https://amule-org.github.io/docs/manual/interfaces/amuleapi). Activa las conexiones externas y configura el acceso del servicio al núcleo de aMule. Define una contraseña de administrador para el servicio web e inicia aMule y amuleapi. Conecta aMule a eD2k o Kad antes de buscar.
+3. En MuleHub, introduce el token de lectura y la contraseña de administrador de **amuleapi**. La URL local predeterminada es `http://127.0.0.1:4713`. Para una instalación remota, indica la URL HTTPS del servicio. También puedes proporcionar los valores mediante `TMDB_READ_TOKEN`, `AMULE_PASSWORD` y `AMULE_URL`. La aplicación conserva los datos introducidos solo durante la sesión.
+
+## Buscar y descargar
+
+Busca un título, elige una ficha y, si es una serie, elige temporada y episodio. Pulsa **Buscar archivo en aMule**. El modo `global` usa eD2k y `kad` usa Kad. El modo `all` requiere que el núcleo admita la búsqueda combinada.
+
+MuleHub busca usando los títulos traducido y original cuando se distinguen. Para una película con año conocido, exige el título seguido del año en el nombre del archivo. Para una serie, exige un marcador de episodio como `S02E03` o `2x03` después del título. Prioriza archivos con alguna fuente completa, luego el idioma y la resolución preferidos y, por último, el número de fuentes completas y totales. El idioma y la resolución se estiman a partir del nombre.
+
+Por defecto, puedes revisar hasta cinco candidatos antes de confirmar. Si activas la descarga automática, MuleHub envía el primer candidato con coincidencia de año o episodio y al menos una fuente completa. aMule gestiona la transferencia y guarda el archivo en su carpeta de descargas.
+
+## Créditos
+
+This product uses the TMDB API but is not endorsed or certified by TMDB.
+
+Logotipo de TMDB por Travis Bell, obtenido de [Wikimedia Commons](https://commons.wikimedia.org/wiki/File:Tmdb.new.logo.svg) bajo [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
