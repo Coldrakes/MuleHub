@@ -115,15 +115,24 @@ def ranked_results(rows, item, episode=None, language="", resolution="1080p"):
     return [row for _, row in candidates]
 
 
+def validate_mule_url(url):
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+    except ValueError:
+        raise ServiceError("La URL de aMule no es válida.") from None
+    local = parsed.hostname in {"localhost", "127.0.0.1", "::1"}
+    if (
+        not parsed.hostname or parsed.username is not None or parsed.query or parsed.fragment
+        or any(char.isspace() for char in url) or port == 0
+        or not (parsed.scheme == "https" or (parsed.scheme == "http" and local))
+    ):
+        raise ServiceError("Usa una URL HTTPS o la dirección HTTP local de aMule.")
+
+
 class Mule:
     def __init__(self, url, password):
-        parsed = urlsplit(url)
-        local = parsed.hostname in {"localhost", "127.0.0.1", "::1"}
-        if (
-            not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment
-            or not (parsed.scheme == "https" or (parsed.scheme == "http" and local))
-        ):
-            raise ServiceError("Usa una URL HTTPS o la dirección HTTP local de aMule.")
+        validate_mule_url(url)
         if not password:
             raise ServiceError("Introduce la contraseña de administrador de amuleapi.")
         self.base = url.rstrip("/") + "/api/v1/"

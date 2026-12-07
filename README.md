@@ -14,7 +14,13 @@ python -m venv .venv
 
 1. Obtén el **token de lectura de la API** en la configuración de tu cuenta de [TMDB](https://developer.themoviedb.org/docs/authentication-application).
 2. Usa [aMule 3.1.0 o posterior con amuleapi](https://amule-org.github.io/docs/manual/interfaces/amuleapi). Activa las conexiones externas y configura el acceso del servicio al núcleo de aMule. Define una contraseña de administrador para el servicio web e inicia aMule y amuleapi. Conecta aMule a eD2k o Kad antes de buscar.
-3. En MuleHub, introduce el token de lectura y la contraseña de administrador de **amuleapi**. La URL local predeterminada es `http://127.0.0.1:4713`. Para una instalación remota, indica la URL HTTPS del servicio. También puedes proporcionar los valores mediante `TMDB_READ_TOKEN`, `AMULE_PASSWORD` y `AMULE_URL`. La aplicación conserva los datos introducidos solo durante la sesión.
+3. En MuleHub, abre **Opciones**, introduce el token de lectura y la contraseña de administrador de **amuleapi**, y pulsa **Guardar**. La URL local predeterminada es `http://127.0.0.1:4713`. Para una instalación remota, indica la URL HTTPS del servicio.
+
+## Opciones
+
+En **Opciones** puedes guardar la URL, la red de aMule, el idioma y la resolución preferidos y el modo de descarga. Windows conserva los ajustes por usuario y el Administrador de credenciales guarda el token de TMDB y la contraseña de amuleapi. Para quitar una credencial guardada, borra su campo y pulsa **Guardar**.
+
+Cuando un campo está vacío, MuleHub usa `TMDB_READ_TOKEN`, `AMULE_PASSWORD` o `AMULE_URL` del entorno, si están definidas. Los valores del entorno se usan durante la sesión.
 
 ## Buscar y descargar
 

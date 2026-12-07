@@ -1,0 +1,147 @@
+import json
+import os
+from dataclasses import dataclass
+
+from keyring.backends.Windows import WinVaultKeyring, pywintypes
+from keyring.errors import KeyringError
+from PySide6.QtCore import QSettings
+from PySide6.QtWidgets import (
+    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QLineEdit, QMessageBox,
+)
+
+from services import ServiceError, validate_mule_url
+
+
+NETWORKS = ("global", "kad", "local", "all")
+RESOLUTIONS = ("1080p", "720p", "2160p")
+DEFAULT_URL = "http://127.0.0.1:4713"
+
+
+@dataclass(frozen=True)
+class Preferences:
+    token: str = ""
+    password: str = ""
+    url: str = ""
+    network: str = NETWORKS[0]
+    language: str = ""
+    resolution: str = RESOLUTIONS[0]
+    auto_download: bool = False
+
+    @property
+    def catalog_token(self):
+        return self.token or os.getenv("TMDB_READ_TOKEN", "").strip()
+
+    @property
+    def mule_password(self):
+        return self.password or os.getenv("AMULE_PASSWORD", "")
+
+    @property
+    def mule_url(self):
+        return self.url or os.getenv("AMULE_URL", "").strip() or DEFAULT_URL
+
+
+class PreferenceStore:
+    service = "MuleHub"
+    account = "credentials"
+
+    def __init__(self):
+        self.settings = QSettings("MuleHub", "MuleHub")
+        self.vault = WinVaultKeyring()
+
+    def load(self):
+        warning = ""
+        try:
+            data = self.vault.get_password(self.service, self.account)
+            secrets = json.loads(data) if data else {}
+            token = secrets.get("token", "")
+            password = secrets.get("password", "")
+            if not isinstance(token, str) or not isinstance(password, str):
+                raise ValueError
+        except (KeyringError, OSError, pywintypes.error, ValueError, AttributeError):
+            token = password = ""
+            warning = "No se pudieron leer las credenciales de Windows."
+        network = self.settings.value("network", NETWORKS[0], type=str)
+        resolution = self.settings.value("resolution", RESOLUTIONS[0], type=str)
+        return Preferences(
+            token=token,
+            password=password,
+            url=self.settings.value("url", "", type=str),
+            network=network if network in NETWORKS else NETWORKS[0],
+            language=self.settings.value("language", "", type=str),
+            resolution=resolution if resolution in RESOLUTIONS else RESOLUTIONS[0],
+            auto_download=self.settings.value("auto_download", False, type=bool),
+        ), warning
+
+    def save(self, preferences, previous):
+        if (preferences.token, preferences.password) != (previous.token, previous.password):
+            try:
+                # Una sola entrada sustituye ambas credenciales, incluso al borrar un campo.
+                data = json.dumps({"token": preferences.token, "password": preferences.password})
+                self.vault.set_password(self.service, self.account, data)
+            except (KeyringError, OSError, pywintypes.error, ValueError):
+                raise ServiceError("No se pudieron guardar las credenciales en Windows.") from None
+        for key in ("url", "network", "language", "resolution", "auto_download"):
+            self.settings.setValue(key, getattr(preferences, key))
+        self.settings.sync()
+        if self.settings.status() != QSettings.Status.NoError:
+            raise ServiceError("Windows no pudo guardar las preferencias de la aplicación.")
+
+
+class OptionsDialog(QDialog):
+    def __init__(self, parent, preferences, store):
+        super().__init__(parent)
+        self.setWindowTitle("Opciones de MuleHub")
+        self.setMinimumWidth(470)
+        self.preferences = preferences
+        self.store = store
+        self.token = QLineEdit(preferences.token)
+        self.password = QLineEdit(preferences.password)
+        for field in (self.token, self.password):
+            field.setEchoMode(QLineEdit.EchoMode.Password)
+        self.token.setPlaceholderText("Usa TMDB_READ_TOKEN si el campo está vacío")
+        self.password.setPlaceholderText("Usa AMULE_PASSWORD si el campo está vacío")
+        self.url = QLineEdit(preferences.url)
+        self.url.setPlaceholderText(preferences.mule_url)
+        self.network = QComboBox()
+        self.network.addItems(NETWORKS)
+        self.network.setCurrentText(preferences.network)
+        self.language = QLineEdit(preferences.language)
+        self.language.setPlaceholderText("Ej. castellano")
+        self.resolution = QComboBox()
+        self.resolution.addItems(RESOLUTIONS)
+        self.resolution.setCurrentText(preferences.resolution)
+        self.auto_download = QCheckBox("Añadir automáticamente si hay fuentes completas")
+        self.auto_download.setChecked(preferences.auto_download)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Save).setText("Guardar")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Cancelar")
+        buttons.accepted.connect(self.save)
+        buttons.rejected.connect(self.reject)
+        layout = QFormLayout(self)
+        for label, field in (
+            ("Token de lectura de TMDB", self.token), ("URL de aMule", self.url),
+            ("Contraseña de amuleapi", self.password), ("Red", self.network),
+            ("Idioma preferido", self.language), ("Resolución preferida", self.resolution),
+            ("Descarga", self.auto_download),
+        ):
+            layout.addRow(label, field)
+        layout.addRow(buttons)
+
+    def save(self):
+        preferences = Preferences(
+            token=self.token.text().strip(),
+            password=self.password.text(),
+            url=self.url.text().strip(),
+            network=self.network.currentText(),
+            language=self.language.text().strip(),
+            resolution=self.resolution.currentText(),
+            auto_download=self.auto_download.isChecked(),
+        )
+        try:
+            validate_mule_url(preferences.mule_url)
+            self.store.save(preferences, self.preferences)
+        except ServiceError as error:
+            QMessageBox.warning(self, "Opciones de MuleHub", str(error))
+            return
+        self.preferences = preferences
+        self.accept()

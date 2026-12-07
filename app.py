@@ -1,4 +1,3 @@
-import os
 import re
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -7,11 +6,15 @@ from pathlib import Path
 from PySide6.QtCore import QTimer, Qt
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
+    QApplication, QComboBox, QDialog, QHBoxLayout, QLabel, QLineEdit,
     QListWidget, QMessageBox, QPushButton, QSplitter, QVBoxLayout, QWidget,
 )
 
+from preferences import OptionsDialog, PreferenceStore
 from services import Catalog, Mule, ServiceError, ranked_results, request, title, titles, year
+
+
+VERSION = "0.0.2-alpha"
 
 
 class Window(QWidget):
@@ -25,35 +28,20 @@ class Window(QWidget):
         self.timer.setInterval(100)
         self.timer.timeout.connect(self.finish_work)
 
-        self.token = QLineEdit(os.getenv("TMDB_READ_TOKEN", ""))
-        self.password = QLineEdit(os.getenv("AMULE_PASSWORD", ""))
-        for field in (self.token, self.password):
-            field.setEchoMode(QLineEdit.EchoMode.Password)
-        self.url = QLineEdit(os.getenv("AMULE_URL", "http://127.0.0.1:4713"))
-        self.network = QComboBox()
-        self.network.addItems(["global", "kad", "local", "all"])
-        self.language = QLineEdit()
-        self.language.setPlaceholderText("Ej. castellano")
-        self.resolution = QComboBox()
-        self.resolution.addItems(["1080p", "720p", "2160p"])
-        self.auto_download = QCheckBox("Añadir automáticamente si hay fuentes completas")
-        settings = QFormLayout()
-        for label, field in (
-            ("Token de lectura de TMDB", self.token), ("URL de aMule", self.url),
-            ("Contraseña de amuleapi", self.password), ("Red", self.network),
-            ("Idioma preferido", self.language), ("Resolución preferida", self.resolution),
-            ("Descarga", self.auto_download),
-        ):
-            settings.addRow(label, field)
+        self.store = PreferenceStore()
+        self.preferences, warning = self.store.load()
 
         self.query = QLineEdit()
         self.query.setPlaceholderText("Título de una película o serie")
         self.query.returnPressed.connect(self.search_catalog)
         search_button = QPushButton("Buscar en TMDB")
         search_button.clicked.connect(self.search_catalog)
+        options_button = QPushButton("Opciones")
+        options_button.clicked.connect(self.show_options)
         search_bar = QHBoxLayout()
         search_bar.addWidget(self.query)
         search_bar.addWidget(search_button)
+        search_bar.addWidget(options_button)
 
         self.results = QListWidget()
         self.results.currentRowChanged.connect(self.show_title)
@@ -80,7 +68,8 @@ class Window(QWidget):
         splitter.addWidget(details)
         splitter.setSizes([370, 550])
 
-        self.status = QLabel("Busca un título para empezar.")
+        hint = "Busca un título para empezar." if self.preferences.catalog_token else "Configura tu token de TMDB en Opciones."
+        self.status = QLabel(warning or hint)
         credits = QPushButton("Créditos")
         credits.clicked.connect(self.show_credits)
         footer = QHBoxLayout()
@@ -89,7 +78,6 @@ class Window(QWidget):
         footer.addWidget(credits)
         self.controls = QWidget()
         controls_layout = QVBoxLayout(self.controls)
-        controls_layout.addLayout(settings)
         controls_layout.addLayout(search_bar)
         controls_layout.addWidget(splitter, 1)
         layout = QVBoxLayout(self)
@@ -97,9 +85,15 @@ class Window(QWidget):
         layout.addWidget(self.status)
         layout.addLayout(footer)
 
+    def show_options(self):
+        dialog = OptionsDialog(self, self.preferences, self.store)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.preferences = dialog.preferences
+            self.status.setText("Opciones guardadas.")
+
     def show_credits(self):
         dialog = QMessageBox(self)
-        dialog.setWindowTitle("Créditos de MuleHub")
+        dialog.setWindowTitle(f"Créditos de MuleHub {VERSION}")
         dialog.setText("Datos e imágenes de The Movie Database (TMDB).")
         dialog.setInformativeText("This product uses the TMDB API but is not endorsed or certified by TMDB.")
         logo = QPixmap(str(Path(__file__).with_name("tmdb.svg")))
@@ -131,7 +125,10 @@ class Window(QWidget):
 
     def search_catalog(self):
         query = self.query.text().strip()
-        token = self.token.text().strip()
+        token = self.preferences.catalog_token
+        if not token:
+            self.status.setText("Configura el token de lectura de TMDB en Opciones.")
+            return
         if query:
             self.run("Buscando en TMDB…", lambda: Catalog(token).search(query), self.show_results)
 
@@ -159,7 +156,7 @@ class Window(QWidget):
         original = item.get("original_title") or item.get("original_name")
         overview = item.get("overview") or "Sin sinopsis disponible."
         self.summary.setText(f"{original}\n\n{overview}" if original and original != title(item) else overview)
-        token = self.token.text().strip()
+        token = self.preferences.catalog_token
 
         def load():
             seasons = []
@@ -196,7 +193,7 @@ class Window(QWidget):
         if season is None or index < 0:
             return
         series_id = self.items[index]["id"]
-        token = self.token.text().strip()
+        token = self.preferences.catalog_token
         self.run(
             "Cargando episodios…",
             lambda: Catalog(token).get(f"tv/{series_id}/season/{season}")["episodes"],
@@ -220,24 +217,25 @@ class Window(QWidget):
         episode = None
         if item["media_type"] == "tv":
             episode = self.season.currentData(), self.episode.currentData()
-        network = self.network.currentText()
-        language = self.language.text().strip()
-        resolution = self.resolution.currentText()
-        url, password = self.url.text().strip(), self.password.text()
+        preferences = self.preferences
+        if not preferences.mule_password:
+            self.status.setText("Configura la contraseña de amuleapi en Opciones.")
+            return
 
         def find():
-            mule = Mule(url, password)
+            mule = Mule(preferences.mule_url, preferences.mule_password)
             marker = f"S{episode[0]:02}E{episode[1]:02}" if episode else year(item)
             rows = {}
             for variant in titles(item):
                 # El filtro local verifica el año o episodio con el nombre del archivo.
                 query = f"{variant} {marker}".strip() if episode is None else variant
-                for row in mule.search(query, network):
+                for row in mule.search(query, preferences.network):
                     key = row["hash"].lower()
                     existing = rows.get(key)
                     if not existing or row["sources"]["total"] > existing["sources"]["total"]:
                         rows[key] = row
-            return mule, ranked_results(rows.values(), item, episode, language, resolution), marker
+            ranked = ranked_results(rows.values(), item, episode, preferences.language, preferences.resolution)
+            return mule, ranked, marker
 
         self.run("Buscando archivos en aMule. La búsqueda puede tardar hasta dos minutos…", find, self.confirm_download)
 
@@ -246,7 +244,7 @@ class Window(QWidget):
         if not rows:
             self.status.setText(f"No hay archivos que coincidan con la ficha {marker}.".strip())
             return
-        if self.auto_download.isChecked() and marker and rows[0]["sources"]["complete"] > 0:
+        if self.preferences.auto_download and marker and rows[0]["sources"]["complete"] > 0:
             self.enqueue(mule, rows[0]["hash"])
             return
         dialog = QMessageBox(self)
@@ -285,6 +283,7 @@ class Window(QWidget):
 
 if __name__ == "__main__":
     application = QApplication(sys.argv)
+    application.setApplicationVersion(VERSION)
     window = Window()
     window.show()
     sys.exit(application.exec())
