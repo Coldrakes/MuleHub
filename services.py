@@ -9,10 +9,21 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
 class ServiceError(Exception):
-    pass
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
 
 
 VIDEO_EXTENSIONS = {".mkv", ".mp4", ".avi", ".mov", ".webm", ".m4v", ".wmv"}
+RESOLUTION_MARKER = re.compile(r"(?<![a-z0-9])(?:(?:4320|2160|1440|1080|720|576|480|360)[pi]|[48]k|uhd)(?![a-z0-9])")
+
+
+def video_resolution(name):
+    match = RESOLUTION_MARKER.search(name.casefold())
+    if not match:
+        return ""
+    value = match[0]
+    return {"8k": "4320p", "4k": "2160p", "uhd": "2160p"}.get(value, value)
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -34,7 +45,7 @@ def request(url, token="", body=None, method=None, binary=False):
             data = response.read()
             return data if binary else json.loads(data) if data else None
     except HTTPError as error:
-        raise ServiceError(f"{urlsplit(url).hostname} respondió HTTP {error.code}.") from None
+        raise ServiceError(f"{urlsplit(url).hostname} respondió HTTP {error.code}.", error.code) from None
     except (URLError, TimeoutError, OSError):
         raise ServiceError(f"No se pudo conectar con {urlsplit(url).hostname}.") from None
     except ValueError:

@@ -1,9 +1,11 @@
 import sys
+import sqlite3
+import time
 from concurrent.futures import ThreadPoolExecutor
 from html import escape
 from pathlib import Path
 
-from PySide6.QtCore import QRectF, QSize, QTimer, Qt
+from PySide6.QtCore import QRectF, QSize, QStandardPaths, QTimer, Qt
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QComboBox, QDialog, QHBoxLayout, QLabel, QLineEdit,
@@ -11,8 +13,10 @@ from PySide6.QtWidgets import (
     QSizePolicy, QStackedWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
-from library import LibraryInventory, published_episodes, resolve_library_series, scan_library, series_status
+from diagnostics import configure_diagnostics, describe_error, record_error
+from library import LibraryInventory, available_resolutions, published_episodes, resolve_library_series, scan_libraries, series_status
 from media_detail import MediaPage, SeriesPage, image_path, portrait_icon
+from organizer import Organizer
 from preferences import OptionsDialog, PreferenceStore
 from services import Catalog, Mule, ServiceError, normalize, request, title, year
 
@@ -127,9 +131,20 @@ class Window(QWidget):
         self.executor = ThreadPoolExecutor(max_workers=1)
         self.artwork_executor = ThreadPoolExecutor(max_workers=4)
         self.library_executor = ThreadPoolExecutor(max_workers=2)
+        self.library_scan_executor = ThreadPoolExecutor(max_workers=1)
+        self.organizer_executor = ThreadPoolExecutor(max_workers=1)
+        data = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.GenericDataLocation)
+        data_directory = Path(data) / "MuleHub"
+        configure_diagnostics(data_directory)
+        self.organizer = Organizer(data_directory / "transfers.sqlite3")
+        self.organizer_job = None
+        self.next_organization = 0
+        self.organization_requested = False
         self.inventory = LibraryInventory()
         self.library_result = None
         self.library_job = None
+        self.library_scan_locations = ()
+        self.library_refresh_pending = False
         self.library_error = ""
         self.coverage_jobs = {}
         self.coverage = {}
@@ -153,6 +168,9 @@ class Window(QWidget):
         self.library_timer = QTimer(self)
         self.library_timer.setInterval(150)
         self.library_timer.timeout.connect(self.update_library)
+        self.organizer_timer = QTimer(self)
+        self.organizer_timer.setInterval(1000)
+        self.organizer_timer.timeout.connect(self.update_organization)
 
         self.store = PreferenceStore()
         self.preferences, warning = self.store.load()
@@ -262,6 +280,11 @@ class Window(QWidget):
         self.queue_list.setAccessibleName("Cola de descargas de aMule")
         self.queue_list.setWordWrap(True)
         queue_layout.addLayout(queue_header)
+        self.organization_status = QLabel()
+        self.organization_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.organization_status.setWordWrap(True)
+        self.organization_status.setObjectName("muted")
+        queue_layout.addWidget(self.organization_status)
         queue_layout.addWidget(self.queue_list, 1)
         self.pages.addWidget(self.queue_page)
 
@@ -275,7 +298,7 @@ class Window(QWidget):
         scan = QPushButton("Escanear")
         scan.clicked.connect(self.rescan_library)
         library_header.addWidget(scan)
-        configure = QPushButton("Cambiar carpeta")
+        configure = QPushButton("Cambiar carpetas")
         configure.clicked.connect(self.show_options)
         library_header.addWidget(configure)
         self.verify_series_button = QPushButton("Comprobar serie")
@@ -344,8 +367,9 @@ class Window(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.controls)
         self.update_layout()
-        if self.preferences.library_directory:
+        if self.preferences.library_locations:
             self.scan_local_library()
+        self.organizer_timer.start()
         if self.preferences.catalog_token:
             QTimer.singleShot(0, lambda: self.load_catalog(""))
 
@@ -389,8 +413,9 @@ class Window(QWidget):
         dialog = OptionsDialog(self, self.preferences, self.store)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             token_changed = self.preferences.catalog_token != dialog.preferences.catalog_token
-            library_changed = self.preferences.library_directory != dialog.preferences.library_directory
+            library_changed = self.preferences.library_locations != dialog.preferences.library_locations
             self.preferences = dialog.preferences
+            self.next_organization = 0
             self.status.setText("Ajustes guardados.")
             if token_changed or not self.shelves:
                 self.catalog_pages.clear()
@@ -408,39 +433,56 @@ class Window(QWidget):
         self.kind = ""
         self.nav_buttons["library"].setChecked(True)
         self.pages.setCurrentWidget(self.library_page)
-        if self.library_result is None and self.library_job is None and self.preferences.library_directory:
+        if self.library_result is None and self.library_job is None and self.preferences.library_locations:
             self.scan_local_library()
         self.render_library()
 
     def scan_local_library(self):
-        if self.library_job is not None:
+        locations = self.preferences.library_locations
+        new_locations = locations != self.library_scan_locations
+        if self.library_job is not None and not self.library_job.done():
+            if not new_locations:
+                # El escaneo en curso pudo empezar antes de que terminara el traslado.
+                self.library_refresh_pending = True
+                return
             self.library_job.cancel()
-        self.library_result = None
+        if new_locations:
+            self.library_result = None
+            self.inventory = LibraryInventory()
         self.library_error = ""
-        self.inventory = LibraryInventory()
-        directory = self.preferences.library_directory
-        self.library_job = self.library_executor.submit(scan_library, directory) if directory else None
+        self.library_scan_locations = locations
+        self.library_refresh_pending = False
+        self.library_job = self.library_scan_executor.submit(scan_libraries, locations) if locations else None
         if self.library_job is not None:
             self.library_timer.start()
-        self.refresh_availability()
+        if new_locations:
+            self.refresh_availability()
 
     def rescan_library(self):
+        if not self.preferences.library_locations:
+            self.render_library()
+            return
         self.scan_local_library()
-        self.render_library()
+        self.request_organization()
+        self.status.setText("Escaneando la biblioteca local…")
 
     def update_library(self):
         changed = False
         if self.library_job is not None and self.library_job.done():
             job = self.library_job
             self.library_job = None
-            try:
-                self.library_result = job.result()
-                self.inventory = LibraryInventory(self.library_result.entries)
-            except ServiceError as error:
-                self.library_error = str(error)
-            if self.pages.currentWidget() == self.library_page:
-                self.render_library()
-            changed = True
+            if self.library_refresh_pending:
+                self.scan_local_library()
+            else:
+                try:
+                    self.library_result = job.result()
+                    self.inventory = LibraryInventory(self.library_result.entries)
+                except (ServiceError, OSError, ValueError, RuntimeError) as error:
+                    record_error("Escaneo de la biblioteca", error)
+                    self.library_error = str(error) if isinstance(error, ServiceError) else describe_error(error)
+                if self.pages.currentWidget() == self.library_page:
+                    self.render_library()
+                changed = True
         for series_id, job in list(self.coverage_jobs.items()):
             if job.done():
                 del self.coverage_jobs[series_id]
@@ -457,10 +499,11 @@ class Window(QWidget):
     def render_library(self):
         self.library_tree.clear()
         self.library_nodes.clear()
-        directory = self.preferences.library_directory
-        self.library_path.setText(directory)
-        if not directory:
-            self.status.setText("Elige una carpeta para escanear tu biblioteca.")
+        locations = self.preferences.library_locations
+        labels = {"movie": "Películas", "tv": "Series", "": "Biblioteca anterior"}
+        self.library_path.setText("\n".join(f"{labels[kind]} · {path}" for path, kind in locations))
+        if not locations:
+            self.status.setText("Elige las carpetas de películas y series en Ajustes.")
         elif self.library_job is not None:
             self.status.setText("Escaneando la biblioteca local…")
         elif self.library_error:
@@ -585,8 +628,19 @@ class Window(QWidget):
         self.update_library_markers()
 
     def mark_detail_availability(self, item):
-        page = self.movie_page if item["media_type"] == "movie" else self.series_page
+        is_movie = item["media_type"] == "movie"
+        page = self.movie_page if is_movie else self.series_page
         page.set_availability(self.availability_for(item))
+        matching = self.inventory.matching(item)
+        if is_movie:
+            page.set_resolution(available_resolutions(matching))
+        else:
+            episodes = {}
+            for entry in matching:
+                episodes.setdefault((entry.season, entry.episode), []).append(entry)
+            self.series_page.set_episode_resolutions({
+                key: available_resolutions(entries) for key, entries in episodes.items()
+            })
 
     def show_queue(self):
         self.kind = ""
@@ -634,6 +688,7 @@ class Window(QWidget):
         if self.timer.isActive():
             return
         self.controls.setEnabled(False)
+        self.operation = message.rstrip("…")
         self.status.setText(message)
         self.callback = callback
         self.future = self.executor.submit(work)
@@ -649,6 +704,9 @@ class Window(QWidget):
             self.callback(self.future.result())
         except ServiceError as error:
             self.status.setText(str(error))
+        except (OSError, sqlite3.Error) as error:
+            record_error(self.operation, error)
+            self.status.setText(f"{self.operation}. {describe_error(error)}")
         except (KeyError, TypeError, ValueError, AttributeError):
             self.status.setText("La respuesta del servicio no tiene el formato esperado.")
 
@@ -952,17 +1010,17 @@ class Window(QWidget):
             ranked = mule.find_media(
                 item, episode, preferences.network, preferences.language, preferences.resolution,
             )
-            return mule, ranked, marker
+            return mule, ranked, marker, item, episode
 
         self.run("Buscando archivos en aMule. La búsqueda puede tardar unos minutos…", find, self.confirm_download)
 
     def confirm_download(self, result):
-        mule, rows, marker = result
+        mule, rows, marker, item, episode = result
         if not rows:
             self.status.setText(f"No hay archivos que coincidan con la ficha {marker}.".strip())
             return
         if self.preferences.auto_download and marker and rows[0]["sources"]["complete"] > 0:
-            self.enqueue(mule, rows[0])
+            self.enqueue(mule, rows[0], item, episode)
             return
         dialog = QMessageBox(self)
         dialog.setTextFormat(Qt.TextFormat.PlainText)
@@ -980,14 +1038,48 @@ class Window(QWidget):
         dialog.setStandardButtons(QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel)
         dialog.button(QMessageBox.StandardButton.Ok).setText("Añadir a aMule")
         if dialog.exec() == QMessageBox.StandardButton.Ok:
-            self.enqueue(mule, choices.currentData())
+            self.enqueue(mule, choices.currentData(), item, episode)
 
-    def enqueue(self, mule, row):
+    def enqueue(self, mule, row, item, episode):
         self.run(
             "Enviando el archivo a aMule…",
-            lambda: mule.download(row["hash"], row.get("ecid")),
-            lambda _: self.status.setText("aMule aceptó el archivo en la cola de descargas."),
+            lambda: self.organizer.enqueue(mule, row, item, episode),
+            self.download_queued,
         )
+
+    def download_queued(self, _result):
+        self.status.setText("aMule aceptó el archivo en la cola de descargas.")
+        self.request_organization()
+
+    def request_organization(self):
+        self.organization_requested = True
+        self.update_organization()
+
+    def update_organization(self):
+        if self.organizer_job is not None:
+            if not self.organizer_job.done():
+                return
+            job = self.organizer_job
+            self.organizer_job = None
+            self.next_organization = 0 if self.organization_requested else time.monotonic() + 15
+            try:
+                moved, problems = job.result()
+            except (ServiceError, OSError, sqlite3.Error, KeyError, TypeError, ValueError) as error:
+                record_error("Organización automática", error)
+                detail = str(error) if isinstance(error, ServiceError) else describe_error(error)
+                self.organization_status.setText(f"Organización automática. {detail}")
+                return
+            if moved:
+                self.scan_local_library()
+                if self.pages.currentWidget() == self.library_page:
+                    self.status.setText("Traslado completo. Actualizando la biblioteca…")
+                self.organization_status.setText(f"Trasladados a la biblioteca: {', '.join(moved)}")
+            if problems:
+                self.organization_status.setText("\n".join(problems))
+            return
+        if self.organization_requested or time.monotonic() >= self.next_organization:
+            self.organization_requested = False
+            self.organizer_job = self.organizer_executor.submit(self.organizer.organize, self.preferences)
 
     def closeEvent(self, event):
         if self.timer.isActive():
@@ -999,6 +1091,9 @@ class Window(QWidget):
         self.artwork_executor.shutdown(wait=False, cancel_futures=True)
         self.library_timer.stop()
         self.library_executor.shutdown(wait=False, cancel_futures=True)
+        self.library_scan_executor.shutdown(wait=False, cancel_futures=True)
+        self.organizer_timer.stop()
+        self.organizer_executor.shutdown(wait=False, cancel_futures=True)
         super().closeEvent(event)
 
 

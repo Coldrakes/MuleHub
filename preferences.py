@@ -1,6 +1,7 @@
 import json
 import os
 from dataclasses import dataclass
+from pathlib import Path
 
 from keyring.backends.Windows import WinVaultKeyring, pywintypes
 from keyring.errors import KeyringError
@@ -28,6 +29,14 @@ class Preferences:
     resolution: str = RESOLUTIONS[0]
     auto_download: bool = False
     library_directory: str = ""
+    movies_directory: str = ""
+    series_directory: str = ""
+
+    @property
+    def library_locations(self):
+        return tuple((path, kind) for path, kind in (
+            (self.movies_directory, "movie"), (self.series_directory, "tv"),
+        ) if path) or (((self.library_directory, ""),) if self.library_directory else ())
 
     @property
     def catalog_token(self):
@@ -73,6 +82,8 @@ class PreferenceStore:
             resolution=resolution if resolution in RESOLUTIONS else RESOLUTIONS[0],
             auto_download=self.settings.value("auto_download", False, type=bool),
             library_directory=self.settings.value("library_directory", "", type=str),
+            movies_directory=self.settings.value("movies_directory", "", type=str),
+            series_directory=self.settings.value("series_directory", "", type=str),
         ), warning
 
     def save(self, preferences, previous):
@@ -83,7 +94,7 @@ class PreferenceStore:
                 self.vault.set_password(self.service, self.account, data)
             except (KeyringError, OSError, pywintypes.error, ValueError):
                 raise ServiceError("No se pudieron guardar las credenciales en Windows.") from None
-        for key in ("url", "network", "language", "resolution", "auto_download", "library_directory"):
+        for key in ("url", "network", "language", "resolution", "auto_download", "library_directory", "movies_directory", "series_directory"):
             self.settings.setValue(key, getattr(preferences, key))
         self.settings.sync()
         if self.settings.status() != QSettings.Status.NoError:
@@ -115,13 +126,8 @@ class OptionsDialog(QDialog):
         self.resolution.setCurrentText(preferences.resolution)
         self.auto_download = QCheckBox("Añadir automáticamente si hay fuentes completas")
         self.auto_download.setChecked(preferences.auto_download)
-        self.library_directory = QLineEdit(preferences.library_directory)
-        self.library_directory.setPlaceholderText("Carpeta de películas y series")
-        choose_directory = QPushButton("Examinar…")
-        choose_directory.clicked.connect(self.choose_library_directory)
-        directory_row = QHBoxLayout()
-        directory_row.addWidget(self.library_directory, 1)
-        directory_row.addWidget(choose_directory)
+        self.movies_directory = QLineEdit(preferences.movies_directory)
+        self.series_directory = QLineEdit(preferences.series_directory)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         buttons.button(QDialogButtonBox.StandardButton.Save).setText("Guardar")
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Cancelar")
@@ -135,15 +141,24 @@ class OptionsDialog(QDialog):
             ("Descarga", self.auto_download),
         ):
             layout.addRow(label, field)
-        layout.addRow("Biblioteca local", directory_row)
+        for name, field in (("Carpeta de películas", self.movies_directory), ("Carpeta de series", self.series_directory)):
+            field.setPlaceholderText(preferences.library_directory or name)
+            row = QHBoxLayout()
+            row.addWidget(field, 1)
+            browse = QPushButton("Examinar…")
+            browse.clicked.connect(lambda _checked, target=field: self.choose_directory(target))
+            row.addWidget(browse)
+            layout.addRow(name, row)
         layout.addRow(buttons)
 
-    def choose_library_directory(self):
-        directory = QFileDialog.getExistingDirectory(self, "Elegir carpeta de biblioteca", self.library_directory.text())
+    def choose_directory(self, field):
+        directory = QFileDialog.getExistingDirectory(self, "Elegir carpeta de biblioteca", field.text() or field.placeholderText())
         if directory:
-            self.library_directory.setText(directory)
+            field.setText(directory)
 
     def save(self):
+        movies = self.movies_directory.text().strip()
+        series = self.series_directory.text().strip()
         preferences = Preferences(
             token=self.token.text().strip(),
             password=self.password.text(),
@@ -152,10 +167,14 @@ class OptionsDialog(QDialog):
             language=self.language.text().strip(),
             resolution=self.resolution.currentText(),
             auto_download=self.auto_download.isChecked(),
-            library_directory=self.library_directory.text().strip(),
+            library_directory="" if movies or series else self.preferences.library_directory,
+            movies_directory=movies,
+            series_directory=series,
         )
         try:
             validate_mule_url(preferences.mule_url)
+            if any(path and not Path(path).is_absolute() for path in (movies, series)):
+                raise ServiceError("Indica rutas absolutas para las carpetas de películas y series.")
             self.store.save(preferences, self.preferences)
         except ServiceError as error:
             QMessageBox.warning(self, "Ajustes de MuleHub", str(error))

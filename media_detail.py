@@ -93,6 +93,9 @@ class MediaPage(QScrollArea):
         self.availability = self.text("movieMeta")
         self.availability.hide()
         hero_text.addWidget(self.availability)
+        self.resolution = self.text("movieMeta")
+        self.resolution.hide()
+        hero_text.addWidget(self.resolution)
         self.download_button = QPushButton("Buscar en aMule")
         self.download_button.setObjectName("primary")
         if download is not None:
@@ -173,6 +176,10 @@ class MediaPage(QScrollArea):
         self.availability.setText(state)
         self.availability.setVisible(bool(state))
 
+    def set_resolution(self, resolution):
+        self.resolution.setText(f"Resolución · {resolution}" if resolution else "")
+        self.resolution.setVisible(bool(resolution))
+
     def show_media(self, item):
         self.heading.setText(title(item))
         self.fit_title()
@@ -244,6 +251,11 @@ class EpisodeCard(QWidget):
                 label.setTextFormat(Qt.TextFormat.PlainText)
                 label.setWordWrap(True)
                 fields.addWidget(label)
+        self.resolution = QLabel()
+        self.resolution.setObjectName("muted")
+        self.resolution.setWordWrap(True)
+        self.resolution.hide()
+        fields.addWidget(self.resolution)
         button = QPushButton("Buscar en aMule")
         button.setAccessibleName(f"Buscar en aMule: {heading}")
         button.clicked.connect(download)
@@ -270,6 +282,10 @@ class EpisodeCard(QWidget):
             ))
             self.still.show()
 
+    def set_resolution(self, resolution):
+        self.resolution.setText(f"Resolución · {resolution}" if resolution else "")
+        self.resolution.setVisible(bool(resolution))
+
 
 class SeriesPage(MediaPage):
     def __init__(self, go_back, load_season, download_episode, queue_artwork):
@@ -284,12 +300,14 @@ class SeriesPage(MediaPage):
         self.season_panels = {}
         self.loaded_seasons = set()
         self.episode_cards = []
+        self.episode_resolutions = {}
         self.reset_seasons()
 
     def reset_seasons(self):
         self.season_panels.clear()
         self.loaded_seasons.clear()
         self.episode_cards.clear()
+        self.episode_resolutions.clear()
         while self.season_layout.count():
             widget = self.season_layout.takeAt(0).widget()
             widget.hide()
@@ -338,7 +356,8 @@ class SeriesPage(MediaPage):
             card = EpisodeCard(episode, lambda _checked=False, target=(season, number): self.download_episode(target))
             card.adapt(self.compact)
             path = image_path(episode.get("still_path"))
-            self.episode_cards.append((path, card))
+            self.episode_cards.append((path, card, (season, number)))
+            card.set_resolution(self.episode_resolutions.get((season, number), ""))
             if path:
                 card.set_still(self.queue_artwork(path))
             layout.addWidget(card)
@@ -350,10 +369,15 @@ class SeriesPage(MediaPage):
 
     def adapt(self, compact):
         super().adapt(compact)
-        for _, card in self.episode_cards:
+        for _, card, _ in self.episode_cards:
             card.adapt(compact)
 
     def update_stills(self, paths, artwork):
-        for path, card in self.episode_cards:
+        for path, card, _ in self.episode_cards:
             if path in paths:
                 card.set_still(artwork[path])
+
+    def set_episode_resolutions(self, resolutions):
+        self.episode_resolutions = resolutions
+        for _, card, episode in self.episode_cards:
+            card.set_resolution(resolutions.get(episode, ""))

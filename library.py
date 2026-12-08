@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
-from services import EPISODE_MARKER, VIDEO_EXTENSIONS, ServiceError, normalize, titles, year
+from services import EPISODE_MARKER, RESOLUTION_MARKER, VIDEO_EXTENSIONS, ServiceError, normalize, titles, video_resolution, year
 
 
 MOVIE_FOLDERS = {"cine", "movie", "movies", "pelicula", "peliculas", "films", "film"}
@@ -16,7 +16,7 @@ NUMBERED_EPISODE = re.compile(r"^(?:(?:e|ep|episode|episodio|capitulo)\s*)?0*(\d
 GENERIC_VIDEO = re.compile(r"(?:video|archivo|pelicula|movie|film|episodio|episode)\s*\d*")
 UNPARSED_EPISODE = re.compile(r"\bs\d{1,2}\s*e\d|\btemporada\s+\d")
 RELEASE_TAG = re.compile(
-    r"(?<!\w)(?:2160p|1080p|720p|480p|4k|uhd|web[ -]?dl|web[ -]?rip|blu[ -]?ray|"
+    RESOLUTION_MARKER.pattern + r"|(?<!\w)(?:web[ -]?dl|web[ -]?rip|blu[ -]?ray|"
     r"b[rd]rip|hdtv|dvdrip|remux|[hx][ -]?26[45]|hevc|hdr10|av1)(?!\w)", re.IGNORECASE,
 )
 
@@ -29,6 +29,7 @@ class LibraryEntry:
     year: str = ""
     season: int | None = None
     episode: int | None = None
+    resolution: str = ""
 
 
 @dataclass(frozen=True)
@@ -57,6 +58,13 @@ def series_status(entries, expected):
         return "Sin comprobar"
     local = {(entry.season, entry.episode) for entry in entries}
     return "Completa" if expected <= local else "Incompleta"
+
+
+def available_resolutions(entries):
+    return " · ".join(sorted(
+        {entry.resolution for entry in entries if entry.resolution},
+        key=lambda value: (int(value[:-1]), value.endswith("p")), reverse=True,
+    ))
 
 
 def published_episodes(catalog, series_id):
@@ -103,8 +111,9 @@ def clean_title(value):
     return value, ""
 
 
-def identify(path, folders, root_name=""):
+def identify(path, folders, root_name="", kind=""):
     stem = readable(path.stem)
+    resolution = video_resolution(stem)
     normalized = normalize(stem)
     if {"sample", "trailer", "teaser"} & set(normalized.split()):
         return None
@@ -115,7 +124,7 @@ def identify(path, folders, root_name=""):
         if (match := SEASON_FOLDER.fullmatch(name))
     ]
     marker = EPISODE_MARKER.search(normalized)
-    series_folder = root_label in SERIES_FOLDERS or SERIES_FOLDERS.intersection(folder_names)
+    series_folder = kind == "tv" or root_label in SERIES_FOLDERS or SERIES_FOLDERS.intersection(folder_names)
     if marker or folders_with_season or series_folder or UNPARSED_EPISODE.search(normalized):
         source = ""
         if folders_with_season:
@@ -140,8 +149,8 @@ def identify(path, folders, root_name=""):
             season, episode = int(season_folder[1]), int(number[1])
         title, year = clean_title(source)
         if title and season is not None and episode:
-            return LibraryEntry("tv", title, path, year, season, episode)
-        return LibraryEntry("unknown", stem or path.name, path)
+            return LibraryEntry("tv", title, path, year, season, episode, resolution)
+        return LibraryEntry("unknown", stem or path.name, path, resolution=resolution)
     title, year = clean_title(stem)
     if title and not year and folders:
         folder_title, folder_year = clean_title(readable(folders[-1]))
@@ -151,12 +160,12 @@ def identify(path, folders, root_name=""):
         if folders and folder_names[-1] not in MOVIE_FOLDERS:
             folder_title, folder_year = clean_title(readable(folders[-1]))
             if folder_title and folder_year:
-                return LibraryEntry("movie", folder_title, path, folder_year)
-        return LibraryEntry("unknown", stem or path.name, path)
-    return LibraryEntry("movie", title, path, year)
+                return LibraryEntry("movie", folder_title, path, folder_year, resolution=resolution)
+        return LibraryEntry("unknown", stem or path.name, path, resolution=resolution)
+    return LibraryEntry("movie", title, path, year, resolution=resolution)
 
 
-def scan_library(directory):
+def scan_library(directory, kind=""):
     try:
         root = Path(directory).expanduser().resolve(strict=True)
         if not root.is_dir():
@@ -190,7 +199,7 @@ def scan_library(directory):
             except OSError as error:
                 errors.append(error)
                 continue
-            entry = identify(path, folders, root.name)
+            entry = identify(path, folders, root.name, kind)
             if entry is not None:
                 entries.append(entry)
     if any(error.filename and Path(error.filename) == root for error in errors):
@@ -199,3 +208,20 @@ def scan_library(directory):
         normalize(entry.title), entry.year, entry.season or 0, entry.episode or 0, str(entry.path).casefold(),
     ))
     return LibraryScan(entries, len(errors))
+
+
+def scan_libraries(locations):
+    entries = {}
+    errors = 0
+    for path, kind in locations:
+        try:
+            result = scan_library(path, kind)
+        except ServiceError:
+            errors += 1
+            continue
+        errors += result.unreadable
+        for entry in result.entries:
+            previous = entries.get(entry.path)
+            if previous is None or previous.kind == "unknown":
+                entries[entry.path] = entry
+    return LibraryScan(list(entries.values()), errors)
