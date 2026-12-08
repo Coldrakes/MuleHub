@@ -21,7 +21,7 @@ from preferences import OptionsDialog, PreferenceStore
 from services import Catalog, Mule, ServiceError, normalize, request, title, year
 
 
-VERSION = "0.0.5-alpha"
+VERSION = "0.0.6-alpha"
 ART_SIZE = QSize(200, 300)
 AVAILABILITY_ROLE = Qt.ItemDataRole.UserRole + 1
 
