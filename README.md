@@ -28,7 +28,7 @@ Cuando un campo está vacío, MuleHub usa `TMDB_READ_TOKEN`, `AMULE_PASSWORD` o 
 
 Al estrechar la ventana, el menú lateral se reduce a iconos, las tarjetas se reducen y la ficha coloca el póster encima de la información. Los carruseles conservan el desplazamiento horizontal y la ficha se puede recorrer verticalmente.
 
-**Solicitudes** muestra las descargas que aMule tiene en cola, con su estado y progreso. Pulsa **Actualizar** para volver a consultar aMule.
+**Solicitudes** muestra las búsquedas automáticas en segundo plano y la cola de aMule con su estado y progreso. Pulsa **Actualizar** para consultar aMule en ese momento.
 
 ## Biblioteca local
 
@@ -63,7 +63,9 @@ MuleHub busca usando los títulos traducido y original cuando se distinguen. Par
 
 Prioriza archivos con alguna fuente completa, luego el idioma y la resolución preferidos y, por último, el número de fuentes completas y totales. El idioma y la resolución se estiman a partir del nombre.
 
-Por defecto, puedes revisar hasta cinco candidatos antes de confirmar. Si activas la descarga automática, MuleHub envía el primer candidato con coincidencia de año o episodio y al menos una fuente completa. aMule gestiona la transferencia y guarda el archivo en su carpeta de descargas.
+Con la descarga automática desactivada, la búsqueda también se realiza en segundo plano. En **Solicitudes**, selecciona la búsqueda y pulsa **Revisar resultados** para comparar hasta cinco candidatos antes de confirmar. Para pasar directamente a la descarga, activa **Descargar el mejor resultado sin confirmación** en **Ajustes**. Las solicitudes automáticas se guardan entre sesiones. Al desactivar el ajuste, las solicitudes automáticas pendientes quedan en pausa.
+
+Con el modo automático disponible puedes usar **Solicitar serie completa** desde la cabecera de una serie o **Solicitar temporada** junto a una temporada. MuleHub busca los episodios emitidos, omite los que ya detecta en la biblioteca y evita solicitudes duplicadas. Las series completas abarcan las temporadas regulares. En **Solicitudes** puedes ver qué episodios están pendientes, cuáles se enviaron a aMule y cuáles no devolvieron resultados. aMule gestiona la transferencia.
 
 ## Créditos
 

@@ -75,12 +75,17 @@ def published_episodes(catalog, series_id):
         number = season["season_number"]
         if number <= 0 or (season.get("air_date") or "") > today:
             continue
-        response = catalog.get(f"tv/{series_id}/season/{number}")
-        for episode in response["episodes"]:
-            aired = episode.get("air_date")
-            if aired and aired <= today:
-                expected.add((number, episode["episode_number"]))
+        expected.update(published_season(catalog, series_id, number, today))
     return expected
+
+
+def published_season(catalog, series_id, season, today=None):
+    today = today or date.today().isoformat()
+    response = catalog.get(f"tv/{series_id}/season/{season}")
+    return {
+        (season, episode["episode_number"]) for episode in response["episodes"]
+        if episode.get("air_date") and episode["air_date"] <= today
+    }
 
 
 def resolve_library_series(catalog, title, release_year):

@@ -118,6 +118,23 @@ class Organizer:
         with closing(self.connect()) as connection, connection:
             connection.execute("UPDATE transfers SET accepted=1 WHERE server=? AND hash=?", (server, file_hash))
 
+    def accepted(self, server, file_hash):
+        if not self.database.is_file():
+            return False
+        with closing(self.connect()) as connection:
+            return connection.execute(
+                "SELECT 1 FROM transfers WHERE server=? AND hash=? AND accepted=1", (server, file_hash),
+            ).fetchone() is not None
+
+    def moved_files(self, url):
+        if not self.database.is_file():
+            return set()
+        server = url.rstrip("/") + "/api/v1/"
+        with closing(self.connect()) as connection:
+            return {row[0] for row in connection.execute(
+                "SELECT hash FROM transfers WHERE server=? AND moved<>''", (server,),
+            )}
+
     def organize(self, preferences):
         url = preferences.mule_url
         if (not preferences.mule_password or not local_server(url)

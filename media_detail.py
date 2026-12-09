@@ -104,12 +104,12 @@ class MediaPage(QScrollArea):
         self.trailer_button = QPushButton("Ver tráiler")
         self.trailer_button.clicked.connect(self.open_trailer)
         self.trailer_key = ""
-        actions = QHBoxLayout()
-        actions.addWidget(self.download_button)
-        actions.addWidget(self.trailer_button)
-        actions.addStretch()
+        self.actions = QHBoxLayout()
+        self.actions.addWidget(self.download_button)
+        self.actions.addWidget(self.trailer_button)
+        self.actions.addStretch()
         hero_text.addSpacing(8)
-        hero_text.addLayout(actions)
+        hero_text.addLayout(self.actions)
         self.hero_layout.addLayout(hero_text, 1)
         layout.addWidget(self.hero)
 
@@ -288,7 +288,7 @@ class EpisodeCard(QWidget):
 
 
 class SeriesPage(MediaPage):
-    def __init__(self, go_back, load_season, download_episode, queue_artwork):
+    def __init__(self, go_back, load_season, download_episode, queue_artwork, request_series, request_season):
         self.season_section = QWidget()
         self.season_layout = QVBoxLayout(self.season_section)
         self.season_layout.setContentsMargins(0, 0, 0, 0)
@@ -297,17 +297,32 @@ class SeriesPage(MediaPage):
         self.load_season = load_season
         self.download_episode = download_episode
         self.queue_artwork = queue_artwork
+        self.request_season = request_season
+        self.automatic = False
+        self.series_request = QPushButton("Solicitar serie completa")
+        self.series_request.setObjectName("primary")
+        self.series_request.clicked.connect(request_series)
+        self.series_request.hide()
+        self.actions.insertWidget(0, self.series_request)
+        self.season_requests = {}
         self.season_panels = {}
         self.loaded_seasons = set()
         self.episode_cards = []
         self.episode_resolutions = {}
         self.reset_seasons()
 
+    def set_automatic(self, enabled):
+        self.automatic = enabled
+        self.series_request.setVisible(enabled)
+        for button in self.season_requests.values():
+            button.setVisible(enabled)
+
     def reset_seasons(self):
         self.season_panels.clear()
         self.loaded_seasons.clear()
         self.episode_cards.clear()
         self.episode_resolutions.clear()
+        self.season_requests.clear()
         while self.season_layout.count():
             widget = self.season_layout.takeAt(0).widget()
             widget.hide()
@@ -333,7 +348,17 @@ class SeriesPage(MediaPage):
             panel.hide()
             self.season_panels[number] = button, panel, layout
             button.toggled.connect(lambda expanded, season_id=number, text=label: self.toggle_season(season_id, text, expanded))
-            self.season_layout.addWidget(button)
+            row = QWidget()
+            row_layout = QHBoxLayout(row)
+            row_layout.setContentsMargins(0, 0, 0, 0)
+            row_layout.addWidget(button, 1)
+            request = QPushButton("Solicitar temporada")
+            request.setAccessibleName(f"Solicitar {name}")
+            request.clicked.connect(lambda _checked, current=number: self.request_season(current))
+            request.setVisible(self.automatic)
+            self.season_requests[number] = request
+            row_layout.addWidget(request)
+            self.season_layout.addWidget(row)
             self.season_layout.addWidget(panel)
         self.season_section.setVisible(bool(seasons))
 

@@ -124,7 +124,7 @@ class OptionsDialog(QDialog):
         self.resolution = QComboBox()
         self.resolution.addItems(RESOLUTIONS)
         self.resolution.setCurrentText(preferences.resolution)
-        self.auto_download = QCheckBox("Añadir automáticamente si hay fuentes completas")
+        self.auto_download = QCheckBox("Descargar el mejor resultado sin confirmación")
         self.auto_download.setChecked(preferences.auto_download)
         self.movies_directory = QLineEdit(preferences.movies_directory)
         self.series_directory = QLineEdit(preferences.series_directory)

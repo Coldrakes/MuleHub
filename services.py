@@ -9,9 +9,10 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
 class ServiceError(Exception):
-    def __init__(self, message, status=None):
+    def __init__(self, message, status=None, reason=""):
         super().__init__(message)
         self.status = status
+        self.reason = reason
 
 
 VIDEO_EXTENSIONS = {".mkv", ".mp4", ".avi", ".mov", ".webm", ".m4v", ".wmv"}
@@ -45,9 +46,20 @@ def request(url, token="", body=None, method=None, binary=False):
             data = response.read()
             return data if binary else json.loads(data) if data else None
     except HTTPError as error:
-        raise ServiceError(f"{urlsplit(url).hostname} respondió HTTP {error.code}.", error.code) from None
+        reason = ""
+        if error.code == 400 and urlsplit(url).path.endswith("/api/v1/search"):
+            try:
+                details = json.loads(error.read(4096)).get("error", {})
+                if (details.get("code") == "amuled_rejected"
+                        and "search expression is too complex" in details.get("message", "").casefold()):
+                    reason = "complex_search"
+            except (OSError, ValueError, AttributeError):
+                pass
+        message = ("aMule rechazó la expresión de búsqueda por compleja."
+                   if reason else f"{urlsplit(url).hostname} respondió HTTP {error.code}.")
+        raise ServiceError(message, error.code, reason) from None
     except (URLError, TimeoutError, OSError):
-        raise ServiceError(f"No se pudo conectar con {urlsplit(url).hostname}.") from None
+        raise ServiceError(f"No se pudo conectar con {urlsplit(url).hostname}.", 0) from None
     except ValueError:
         raise ServiceError("El servicio devolvió una respuesta inválida.") from None
 
@@ -252,9 +264,21 @@ class Mule:
             queries = [episode_queries(variant, episode) for variant in variants]
         rows = []
         ranked = []
-        for batch in zip(*queries):
-            for query in batch:
-                rows.extend(self.search(query, network))
+        for batch_index, batch in enumerate(zip(*queries)):
+            for variant, query in zip(variants, batch):
+                try:
+                    rows.extend(self.search(query, network))
+                except ServiceError as error:
+                    if error.reason != "complex_search":
+                        raise
+                    # aMule limita el número de términos de una expresión.
+                    words = list(dict.fromkeys(variant.split()))[:8]
+                    simpler = " ".join(words)
+                    if episode is not None and batch_index == 0:
+                        simpler += f" s{episode[0]:02}e{episode[1]:02}"
+                    elif episode is None and year(item):
+                        simpler += f" {year(item)}"
+                    rows.extend(self.search(simpler, network))
             ranked = ranked_results(rows, item, episode, language, resolution)
             if ranked and ranked[0]["sources"]["complete"] > 0:
                 break

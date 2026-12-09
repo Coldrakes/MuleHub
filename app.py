@@ -1,3 +1,4 @@
+import json
 import sys
 import sqlite3
 import time
@@ -13,6 +14,7 @@ from PySide6.QtWidgets import (
     QSizePolicy, QStackedWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
+from automatic_requests import AutomaticRequests
 from diagnostics import configure_diagnostics, describe_error, record_error
 from library import LibraryInventory, available_resolutions, published_episodes, resolve_library_series, scan_libraries, series_status
 from media_detail import MediaPage, SeriesPage, image_path, portrait_icon
@@ -137,6 +139,18 @@ class Window(QWidget):
         data_directory = Path(data) / "MuleHub"
         configure_diagnostics(data_directory)
         self.organizer = Organizer(data_directory / "transfers.sqlite3")
+        self.automatic = AutomaticRequests(data_directory / "requests.sqlite3", self.organizer)
+        self.automatic_executor = ThreadPoolExecutor(max_workers=1)
+        self.manual_executor = ThreadPoolExecutor(max_workers=1)
+        self.manual_requests = {}
+        self.automatic_job = None
+        self.next_automatic_check = 0
+        self.automatic_rows_rendered = None
+        self.queue_executor = ThreadPoolExecutor(max_workers=1)
+        self.queue_job = None
+        self.queue_server = None
+        self.queue_rows = {}
+        self.next_queue_check = 0
         self.organizer_job = None
         self.next_organization = 0
         self.organization_requested = False
@@ -171,6 +185,9 @@ class Window(QWidget):
         self.organizer_timer = QTimer(self)
         self.organizer_timer.setInterval(1000)
         self.organizer_timer.timeout.connect(self.update_organization)
+        self.automatic_timer = QTimer(self)
+        self.automatic_timer.setInterval(750)
+        self.automatic_timer.timeout.connect(self.update_requests_page)
 
         self.store = PreferenceStore()
         self.preferences, warning = self.store.load()
@@ -285,6 +302,19 @@ class Window(QWidget):
         self.organization_status.setWordWrap(True)
         self.organization_status.setObjectName("muted")
         queue_layout.addWidget(self.organization_status)
+        self.automatic_heading = QLabel("Búsquedas en segundo plano")
+        self.automatic_heading.setObjectName("muted")
+        self.automatic_list = QListWidget()
+        self.automatic_list.setAccessibleName("Solicitudes automáticas")
+        self.automatic_list.setWordWrap(True)
+        self.automatic_list.currentItemChanged.connect(self.update_review_button)
+        self.review_button = QPushButton("Revisar resultados")
+        self.review_button.setEnabled(False)
+        self.review_button.clicked.connect(self.review_manual_search)
+        queue_layout.addWidget(self.automatic_heading)
+        queue_layout.addWidget(self.automatic_list, 1)
+        queue_layout.addWidget(self.review_button, alignment=Qt.AlignmentFlag.AlignLeft)
+        queue_layout.addWidget(QLabel("Cola de aMule"))
         queue_layout.addWidget(self.queue_list, 1)
         self.pages.addWidget(self.queue_page)
 
@@ -333,7 +363,10 @@ class Window(QWidget):
         )
         self.series_page = SeriesPage(
             self.back_to_catalog, self.load_episodes, self.find_download, self.queue_artwork,
+            lambda: self.add_automatic_request(scope="series"),
+            lambda season: self.add_automatic_request(scope="season", season=season),
         )
+        self.series_page.set_automatic(self.preferences.auto_download)
         self.pages.addWidget(self.movie_page)
         self.pages.addWidget(self.series_page)
 
@@ -370,6 +403,7 @@ class Window(QWidget):
         if self.preferences.library_locations:
             self.scan_local_library()
         self.organizer_timer.start()
+        self.automatic_timer.start()
         if self.preferences.catalog_token:
             QTimer.singleShot(0, lambda: self.load_catalog(""))
 
@@ -415,6 +449,11 @@ class Window(QWidget):
             token_changed = self.preferences.catalog_token != dialog.preferences.catalog_token
             library_changed = self.preferences.library_locations != dialog.preferences.library_locations
             self.preferences = dialog.preferences
+            self.series_page.set_automatic(self.preferences.auto_download)
+            self.next_automatic_check = 0
+            if self.pages.currentWidget() == self.queue_page:
+                self.render_automatic_requests()
+                self.next_queue_check = 0
             self.next_organization = 0
             self.status.setText("Ajustes guardados.")
             if token_changed or not self.shelves:
@@ -646,33 +685,211 @@ class Window(QWidget):
         self.kind = ""
         self.nav_buttons["queue"].setChecked(True)
         self.pages.setCurrentWidget(self.queue_page)
-        self.queue_list.clear()
-        preferences = self.preferences
-        if not preferences.mule_password:
-            self.status.setText("Configura la contraseña de amuleapi en Ajustes.")
-            return
-        self.run(
-            "Consultando la cola de aMule…",
-            lambda: Mule(preferences.mule_url, preferences.mule_password).downloads(),
-            self.show_downloads,
-        )
+        self.render_automatic_requests()
+        self.next_queue_check = 0
+        self.update_amule_queue()
 
-    def show_downloads(self, rows):
+    def download_status(self, row):
         states = {
             "downloading": "Descargando", "waiting": "En espera", "hashing": "Verificando",
             "allocating": "Reservando espacio", "paused": "En pausa", "stopped": "Detenida",
             "completing": "Finalizando", "completed": "Completada", "erroneous": "Error",
             "insufficient_disk": "Espacio insuficiente",
         }
+        state = states.get(row.get("status"), "Estado desconocido")
+        percent = row.get("progress", {}).get("percent")
+        progress = f" · {percent:.0f} %" if isinstance(percent, (int, float)) else ""
+        return state + progress
+
+    def show_downloads(self, rows):
+        scroll = self.queue_list.verticalScrollBar().value()
+        self.queue_list.clear()
         for row in rows:
-            state = states.get(row.get("status"), "Estado desconocido")
-            percent = row.get("progress", {}).get("percent")
-            progress = f" · {percent:.0f} %" if isinstance(percent, (int, float)) else ""
-            label = f"{row['name']}\n{state}{progress}"
+            label = f"{row['name']}\n{self.download_status(row)}"
             item = QListWidgetItem(label)
             item.setToolTip(escape(label).replace("\n", "<br>"))
             self.queue_list.addItem(item)
+        self.queue_list.verticalScrollBar().setValue(scroll)
         self.status.setText(f"Descargas en aMule: {len(rows)}." if rows else "La cola de aMule está vacía.")
+
+    def update_requests_page(self):
+        self.update_manual_searches()
+        self.update_automatic_requests()
+        if self.pages.currentWidget() == self.queue_page:
+            self.update_amule_queue()
+
+    def update_amule_queue(self):
+        preferences = self.preferences
+        if self.queue_server != preferences.mule_url:
+            self.queue_rows = {}
+            self.queue_list.clear()
+        if self.queue_job is not None:
+            if not self.queue_job.done():
+                return
+            job = self.queue_job
+            self.queue_job = None
+            self.next_queue_check = time.monotonic() + 10
+            try:
+                server, rows = job.result()
+            except ServiceError as error:
+                self.status.setText(str(error))
+                return
+            if server == preferences.mule_url:
+                self.queue_server = server
+                self.queue_rows = {row["hash"].lower(): row for row in rows}
+                self.show_downloads(rows)
+                self.render_automatic_requests()
+                return
+            self.next_queue_check = 0
+        if not preferences.mule_password:
+            self.status.setText("Configura la contraseña de amuleapi en Ajustes.")
+            return
+        if time.monotonic() >= self.next_queue_check:
+            self.queue_server = preferences.mule_url
+            self.queue_job = self.queue_executor.submit(
+                lambda: (preferences.mule_url, Mule(preferences.mule_url, preferences.mule_password).downloads()),
+            )
+
+    def render_automatic_requests(self):
+        labels = {
+            "pending": "Pendiente", "working": "Buscando", "queued": "Enviada a aMule",
+            "expanded": "Episodios preparados", "missing": "Sin resultados", "error": "Error",
+            "local": "Ya descargada",
+        }
+        try:
+            requests = self.automatic.rows(self.preferences.mule_url)
+            moved = self.organizer.moved_files(self.preferences.mule_url) if requests else set()
+        except (sqlite3.Error, OSError) as error:
+            record_error("Lectura de solicitudes automáticas", error)
+            self.automatic_heading.setText(describe_error(error))
+            return
+        heading = "Búsquedas en segundo plano"
+        if not self.preferences.auto_download and any(row["state"] in {"pending", "working"} for row in requests):
+            heading += " · En pausa en Ajustes"
+        self.automatic_heading.setText(heading)
+        active = self.queue_rows if self.queue_server == self.preferences.mule_url else {}
+        signature = tuple(
+            (
+                row["id"], row["state"], row["note"], row["hash"] in moved,
+                self.download_status(active[row["hash"]]) if row["hash"] in active else "",
+            )
+            for row in requests
+        )
+        manual_signature = tuple((key, entry["state"]) for key, entry in self.manual_requests.items())
+        signature = self.preferences.mule_url, signature, manual_signature
+        if signature == self.automatic_rows_rendered:
+            return
+        self.automatic_rows_rendered = signature
+        selected = self.automatic_list.currentItem()
+        selected_key = selected.data(Qt.ItemDataRole.UserRole) if selected else None
+        scroll = self.automatic_list.verticalScrollBar().value()
+        self.automatic_list.clear()
+        if not requests and not self.manual_requests:
+            self.automatic_list.addItem("Todavía no hay búsquedas.")
+        for key, entry in reversed(self.manual_requests.items()):
+            item = QListWidgetItem(f"{entry['name']}\n{entry['state']}")
+            item.setData(Qt.ItemDataRole.UserRole, key)
+            self.automatic_list.addItem(item)
+            if selected_key == key:
+                self.automatic_list.setCurrentItem(item)
+        for request in requests:
+            item = json.loads(request["item"])
+            name = title(item)
+            if request["scope"] == "series":
+                name += " · Serie completa"
+            elif request["scope"] == "season":
+                name += f" · Temporada {request['season']}"
+            elif request["episode"] >= 0:
+                name += f" · S{request['season']:02}E{request['episode']:02}"
+            state = labels[request["state"]]
+            if request["hash"] in moved:
+                state = "En la biblioteca"
+            elif request["hash"] in active and request["state"] == "queued":
+                state = self.download_status(active[request["hash"]])
+            if request["state"] == "working" and request["scope"] != "item":
+                state = "Consultando episodios en TMDB"
+            note = f" · {request['note']}" if request["note"] else ""
+            self.automatic_list.addItem(f"{name}\n{state}{note}")
+        self.automatic_list.verticalScrollBar().setValue(scroll)
+
+    def selected_manual_search(self):
+        item = self.automatic_list.currentItem()
+        key = item.data(Qt.ItemDataRole.UserRole) if item else None
+        return key, self.manual_requests.get(key)
+
+    def update_review_button(self):
+        _, entry = self.selected_manual_search()
+        self.review_button.setEnabled(bool(entry and entry.get("result")))
+
+    def review_manual_search(self):
+        key, entry = self.selected_manual_search()
+        if entry and entry.get("result"):
+            self.confirm_download(entry["result"], request_key=key)
+
+    def update_manual_searches(self):
+        changed = False
+        for entry in self.manual_requests.values():
+            future = entry.get("future")
+            if future is None or not future.done():
+                continue
+            entry["future"] = None
+            changed = True
+            try:
+                result = future.result()
+            except (ServiceError, OSError, KeyError, TypeError, ValueError) as error:
+                record_error("Búsqueda manual en aMule", error)
+                entry["state"] = str(error) if isinstance(error, ServiceError) else "No se pudo completar la búsqueda."
+            else:
+                if result[1]:
+                    entry["result"] = result
+                    entry["state"] = f"{len(result[1])} resultados · Listos para revisar"
+                else:
+                    entry["state"] = "Sin coincidencias"
+        if changed and self.pages.currentWidget() == self.queue_page:
+            self.render_automatic_requests()
+
+    def add_automatic_request(self, episode=None, *, scope="item", season=None):
+        item = self.detail_item
+        preferences = self.preferences
+        if not preferences.auto_download or item is None:
+            return
+        if not preferences.mule_password or (scope != "item" and not preferences.catalog_token):
+            self.status.setText("Configura las credenciales de aMule y TMDB en Ajustes.")
+            return
+        try:
+            added = self.automatic.add(preferences.mule_url, item, episode, scope=scope, season=season)
+        except (OSError, sqlite3.Error) as error:
+            record_error("Guardar solicitud automática", error)
+            self.status.setText(describe_error(error))
+            return
+        self.status.setText("Solicitud registrada. Puedes seguirla en Solicitudes." if added else "La solicitud ya está registrada.")
+        self.next_automatic_check = 0
+        self.update_automatic_requests()
+
+    def update_automatic_requests(self):
+        if self.automatic_job is not None:
+            if not self.automatic_job.done():
+                if self.pages.currentWidget() == self.queue_page:
+                    self.render_automatic_requests()
+                return
+            job = self.automatic_job
+            self.automatic_job = None
+            try:
+                processed = job.result()
+            except (OSError, sqlite3.Error) as error:
+                record_error("Cola de búsquedas automáticas", error)
+                self.automatic_heading.setText(describe_error(error))
+                processed = False
+            self.next_automatic_check = 0 if processed else time.monotonic() + 5
+            if self.pages.currentWidget() == self.queue_page:
+                self.render_automatic_requests()
+        preferences = self.preferences
+        if (preferences.auto_download and preferences.mule_password and self.automatic.database.is_file()
+                and self.library_job is None
+                and time.monotonic() >= self.next_automatic_check):
+            self.automatic_job = self.automatic_executor.submit(
+                self.automatic.next_job, preferences, self.inventory,
+            )
 
     def show_credits(self):
         dialog = QMessageBox(self)
@@ -1000,6 +1217,9 @@ class Window(QWidget):
         if item is None or (item["media_type"] == "tv" and episode is None):
             return
         preferences = self.preferences
+        if preferences.auto_download:
+            self.add_automatic_request(episode)
+            return
         if not preferences.mule_password:
             self.status.setText("Configura la contraseña de amuleapi en Ajustes.")
             return
@@ -1012,15 +1232,20 @@ class Window(QWidget):
             )
             return mule, ranked, marker, item, episode
 
-        self.run("Buscando archivos en aMule. La búsqueda puede tardar unos minutos…", find, self.confirm_download)
+        marker = f"S{episode[0]:02}E{episode[1]:02}" if episode else ""
+        key = f"{preferences.mule_url}|{item['media_type']}|{item['id']}|{marker}"
+        previous = self.manual_requests.get(key)
+        if previous and (previous.get("future") or previous.get("result")):
+            self.status.setText("La búsqueda ya está en Solicitudes.")
+            return
+        name = f"{title(item)} · {marker}" if marker else title(item)
+        self.manual_requests[key] = {"name": name, "state": "Buscando en aMule…", "future": self.manual_executor.submit(find)}
+        self.status.setText("Búsqueda en segundo plano. Puedes seguirla en Solicitudes.")
 
-    def confirm_download(self, result):
+    def confirm_download(self, result, request_key=None):
         mule, rows, marker, item, episode = result
         if not rows:
             self.status.setText(f"No hay archivos que coincidan con la ficha {marker}.".strip())
-            return
-        if self.preferences.auto_download and marker and rows[0]["sources"]["complete"] > 0:
-            self.enqueue(mule, rows[0], item, episode)
             return
         dialog = QMessageBox(self)
         dialog.setTextFormat(Qt.TextFormat.PlainText)
@@ -1038,13 +1263,19 @@ class Window(QWidget):
         dialog.setStandardButtons(QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel)
         dialog.button(QMessageBox.StandardButton.Ok).setText("Añadir a aMule")
         if dialog.exec() == QMessageBox.StandardButton.Ok:
-            self.enqueue(mule, choices.currentData(), item, episode)
+            self.enqueue(mule, choices.currentData(), item, episode, request_key)
 
-    def enqueue(self, mule, row, item, episode):
+    def enqueue(self, mule, row, item, episode, request_key=None):
+        def finish(result):
+            if request_key is not None:
+                self.manual_requests[request_key].update(state="Enviada a aMule", result=None)
+                self.render_automatic_requests()
+            self.download_queued(result)
+
         self.run(
             "Enviando el archivo a aMule…",
             lambda: self.organizer.enqueue(mule, row, item, episode),
-            self.download_queued,
+            finish,
         )
 
     def download_queued(self, _result):
@@ -1094,6 +1325,10 @@ class Window(QWidget):
         self.library_scan_executor.shutdown(wait=False, cancel_futures=True)
         self.organizer_timer.stop()
         self.organizer_executor.shutdown(wait=False, cancel_futures=True)
+        self.automatic_timer.stop()
+        self.automatic_executor.shutdown(wait=False, cancel_futures=True)
+        self.manual_executor.shutdown(wait=False, cancel_futures=True)
+        self.queue_executor.shutdown(wait=False, cancel_futures=True)
         super().closeEvent(event)
 
 
