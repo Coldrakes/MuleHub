@@ -5,7 +5,7 @@ from pathlib import Path
 
 from keyring.backends.Windows import WinVaultKeyring, pywintypes
 from keyring.errors import KeyringError
-from PySide6.QtCore import QSettings
+from PySide6.QtCore import QDir, QSettings
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout,
     QLineEdit, QMessageBox, QPushButton,
@@ -146,15 +146,27 @@ class OptionsDialog(QDialog):
             row = QHBoxLayout()
             row.addWidget(field, 1)
             browse = QPushButton("Examinar…")
-            browse.clicked.connect(lambda _checked, target=field: self.choose_directory(target))
+            browse.setAutoDefault(False)
+            browse.clicked.connect(lambda _checked, target=field, label=name: self.choose_directory(target, label))
             row.addWidget(browse)
             layout.addRow(name, row)
         layout.addRow(buttons)
 
-    def choose_directory(self, field):
-        directory = QFileDialog.getExistingDirectory(self, "Elegir carpeta de biblioteca", field.text() or field.placeholderText())
+    def choose_directory(self, field, label):
+        home = Path(QDir.homePath())
+        initial = Path(field.text().strip())
+        # Abrir el diálogo en una unidad local aunque la ruta guardada requiera autenticación SMB.
+        if initial.drive.casefold() != home.drive.casefold() or not initial.is_absolute():
+            initial = home
+        else:
+            try:
+                if not initial.is_dir():
+                    initial = home
+            except OSError:
+                initial = home
+        directory = QFileDialog.getExistingDirectory(self, f"Elegir {label.lower()}", str(initial))
         if directory:
-            field.setText(directory)
+            field.setText(QDir.toNativeSeparators(directory))
 
     def save(self):
         movies = self.movies_directory.text().strip()
