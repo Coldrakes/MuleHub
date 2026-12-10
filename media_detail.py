@@ -230,6 +230,10 @@ class EpisodeCard(QWidget):
         self.still.setObjectName("episodeStill")
         self.still.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.still.hide()
+        self.availability = QLabel(self.still)
+        self.availability.setObjectName("episodeAvailable")
+        self.availability.move(6, 6)
+        self.availability.hide()
         self.body = QBoxLayout(QBoxLayout.Direction.LeftToRight, self)
         self.body.setContentsMargins(14, 14, 14, 14)
         self.body.setSpacing(14)
@@ -253,7 +257,6 @@ class EpisodeCard(QWidget):
                 fields.addWidget(label)
         self.resolution = QLabel()
         self.resolution.setObjectName("muted")
-        self.resolution.setWordWrap(True)
         self.resolution.hide()
         fields.addWidget(self.resolution)
         button = QPushButton("Buscar en aMule")
@@ -282,7 +285,11 @@ class EpisodeCard(QWidget):
             ))
             self.still.show()
 
-    def set_resolution(self, resolution):
+    def set_availability(self, resolution):
+        self.availability.setText("Descargado")
+        self.availability.adjustSize()
+        self.availability.setVisible(resolution is not None)
+        self.still.setVisible(resolution is not None or not self.image.isNull())
         self.resolution.setText(f"Resolución · {resolution}" if resolution else "")
         self.resolution.setVisible(bool(resolution))
 
@@ -306,6 +313,7 @@ class SeriesPage(MediaPage):
         self.actions.insertWidget(0, self.series_request)
         self.season_requests = {}
         self.season_panels = {}
+        self.season_badges = {}
         self.loaded_seasons = set()
         self.episode_cards = []
         self.episode_resolutions = {}
@@ -319,6 +327,7 @@ class SeriesPage(MediaPage):
 
     def reset_seasons(self):
         self.season_panels.clear()
+        self.season_badges.clear()
         self.loaded_seasons.clear()
         self.episode_cards.clear()
         self.episode_resolutions.clear()
@@ -352,6 +361,10 @@ class SeriesPage(MediaPage):
             row_layout = QHBoxLayout(row)
             row_layout.setContentsMargins(0, 0, 0, 0)
             row_layout.addWidget(button, 1)
+            badge = QLabel()
+            badge.hide()
+            self.season_badges[number] = badge
+            row_layout.addWidget(badge)
             request = QPushButton("Solicitar temporada")
             request.setAccessibleName(f"Solicitar {name}")
             request.clicked.connect(lambda _checked, current=number: self.request_season(current))
@@ -382,7 +395,7 @@ class SeriesPage(MediaPage):
             card.adapt(self.compact)
             path = image_path(episode.get("still_path"))
             self.episode_cards.append((path, card, (season, number)))
-            card.set_resolution(self.episode_resolutions.get((season, number), ""))
+            card.set_availability(self.episode_resolutions.get((season, number)))
             if path:
                 card.set_still(self.queue_artwork(path))
             layout.addWidget(card)
@@ -405,4 +418,14 @@ class SeriesPage(MediaPage):
     def set_episode_resolutions(self, resolutions):
         self.episode_resolutions = resolutions
         for _, card, episode in self.episode_cards:
-            card.set_resolution(resolutions.get(episode, ""))
+            card.set_availability(resolutions.get(episode))
+
+    def set_season_availability(self, expected):
+        for season, badge in self.season_badges.items():
+            episodes = {episode for episode in expected if episode[0] == season}
+            complete = episodes <= self.episode_resolutions.keys()
+            badge.setObjectName("episodeAvailable" if complete else "seasonIncomplete")
+            badge.style().unpolish(badge)
+            badge.style().polish(badge)
+            badge.setText("Completa" if complete else "Incompleta")
+            badge.setVisible(bool(episodes))

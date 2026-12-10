@@ -1,16 +1,19 @@
 import errno
+import msvcrt
 import os
 import re
-import shutil
 import sqlite3
 import stat
+import time
 from contextlib import closing
 from pathlib import Path
+from queue import SimpleQueue
 from tempfile import NamedTemporaryFile
 from urllib.parse import urlsplit
 
 from diagnostics import describe_error, record_error
-from services import Mule, ServiceError, VIDEO_EXTENSIONS, title, video_resolution, year
+from library import LibraryEntry
+from services import Mule, OperationCancelled, ServiceError, VIDEO_EXTENSIONS, check_cancelled, title, video_resolution, year
 
 
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
@@ -47,7 +50,8 @@ def file_identity(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
 
 
-def move_file(source, destination, info):
+def move_file(source, destination, info, stop_event=None, report_progress=None):
+    check_cancelled(stop_event)
     if file_identity(source.lstat()) != file_identity(info):
         raise ServiceError("El archivo de origen cambió antes del traslado.")
     try:
@@ -59,15 +63,25 @@ def move_file(source, destination, info):
             raise
 
     temporary = None
+    copied = 0
     try:
         with NamedTemporaryFile(dir=destination.parent, prefix=".mulehub-", suffix=".partial", delete=False) as target:
             temporary = Path(target.name)
             with source.open("rb") as original:
-                shutil.copyfileobj(original, target, 1024 * 1024)
+                while True:
+                    check_cancelled(stop_event)
+                    block = original.read(1024 * 1024)
+                    if not block:
+                        break
+                    target.write(block)
+                    copied += len(block)
+                    if report_progress is not None:
+                        report_progress(copied)
             target.flush()
             os.fsync(target.fileno())
         if temporary.stat().st_size != info.st_size or file_identity(source.lstat()) != file_identity(info):
             raise ServiceError("El archivo de origen cambió durante la copia.")
+        check_cancelled(stop_event)
         temporary.rename(destination)
         temporary = None
         if file_identity(source.lstat()) != file_identity(info):
@@ -79,8 +93,11 @@ def move_file(source, destination, info):
 
 
 class Organizer:
-    def __init__(self, database):
+    def __init__(self, database, stop_event=None):
         self.database = database
+        self.stop_event = stop_event
+        self.moving = None
+        self.incorporated = SimpleQueue()
 
     def connect(self):
         self.database.parent.mkdir(parents=True, exist_ok=True)
@@ -116,31 +133,90 @@ class Organizer:
                     connection.execute("DELETE FROM transfers WHERE server=? AND hash=? AND accepted=0", (server, file_hash))
             raise
         with closing(self.connect()) as connection, connection:
-            connection.execute("UPDATE transfers SET accepted=1 WHERE server=? AND hash=?", (server, file_hash))
+            connection.execute(
+                "UPDATE transfers SET accepted=1, moved='', problem='' WHERE server=? AND hash=?",
+                (server, file_hash),
+            )
 
     def accepted(self, server, file_hash):
         if not self.database.is_file():
             return False
         with closing(self.connect()) as connection:
             return connection.execute(
-                "SELECT 1 FROM transfers WHERE server=? AND hash=? AND accepted=1", (server, file_hash),
+                "SELECT 1 FROM transfers WHERE server=? AND hash=? AND accepted=1 AND moved=''", (server, file_hash),
             ).fetchone() is not None
 
-    def moved_files(self, url):
+    def moved_downloads(self, url):
         if not self.database.is_file():
-            return set()
+            return {}
         server = url.rstrip("/") + "/api/v1/"
         with closing(self.connect()) as connection:
-            return {row[0] for row in connection.execute(
-                "SELECT hash FROM transfers WHERE server=? AND moved<>''", (server,),
+            return {row["hash"]: Path(row["moved"]).name for row in connection.execute(
+                "SELECT hash, moved FROM transfers WHERE server=? AND moved<>''", (server,),
             )}
+
+    def tracked_downloads(self, url):
+        if not self.database.is_file():
+            return {}
+        server = url.rstrip("/") + "/api/v1/"
+        with closing(self.connect()) as connection:
+            return {row["hash"]: row for row in connection.execute(
+                "SELECT hash, kind, title, year, season, episode FROM transfers WHERE server=? AND accepted=1",
+                (server,),
+            )}
+
+    def unassigned_downloads(self, server, rows):
+        if not local_server(server):
+            return set()
+        tracked = set()
+        if self.database.is_file():
+            with closing(self.connect()) as connection:
+                tracked = {row["hash"] for row in connection.execute(
+                    "SELECT hash FROM transfers WHERE server=?", (server,),
+                )}
+        return {
+            row["hash"].lower() for row in rows
+            if row.get("status") == "completed" and row["hash"].lower() not in tracked
+            and Path(row["name"]).suffix.lower() in VIDEO_EXTENSIONS
+        }
+
+    def assign_completed(self, preferences, digest, item, episode):
+        path = preferences.movies_directory if item["media_type"] == "movie" else preferences.series_directory
+        if not path:
+            raise ServiceError("Configura la carpeta de destino de la biblioteca en Ajustes.")
+        if not local_server(preferences.mule_url) or not re.fullmatch(r"[a-f0-9]{32}", digest):
+            raise ServiceError("La descarga debe pertenecer al aMule local.")
+        mule = Mule(preferences.mule_url, preferences.mule_password, self.stop_event)
+        info = mule.call(f"downloads/{digest}")
+        if (info.get("status") != "completed" or info.get("hash", "").lower() != digest
+                or Path(info.get("name") or "").suffix.lower() not in VIDEO_EXTENSIONS):
+            raise ServiceError("El archivo ya no figura como vídeo completado en aMule.")
+        with closing(self.connect()) as connection, connection:
+            change = connection.execute(
+                """INSERT OR IGNORE INTO transfers (server, hash, kind, title, year, season, episode, accepted)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, 1)""",
+                (mule.base, digest, item["media_type"], title(item), year(item), *(episode or (None, None))),
+            )
+            if not change.rowcount:
+                raise ServiceError("El archivo ya está asignado a la biblioteca.")
 
     def organize(self, preferences):
         url = preferences.mule_url
-        if (not preferences.mule_password or not local_server(url)
+        if ((self.stop_event is not None and self.stop_event.is_set())
+                or not preferences.mule_password or not local_server(url)
                 or not (preferences.movies_directory or preferences.series_directory)
                 or not self.database.is_file()):
             return [], []
+        with self.database.with_suffix(".move.lock").open("a+b") as lock:
+            lock.seek(0)
+            try:
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError:
+                return [], []
+            return self.organize_pending(preferences)
+
+    def organize_pending(self, preferences):
+        url = preferences.mule_url
         server = url.rstrip("/") + "/api/v1/"
         with closing(self.connect()) as connection:
             pending = connection.execute(
@@ -148,11 +224,13 @@ class Organizer:
             ).fetchall()
         if not pending:
             return [], []
-        mule = Mule(url, preferences.mule_password)
+        mule = Mule(url, preferences.mule_password, self.stop_event)
         queue = {row["hash"].lower(): row for row in mule.downloads()}
         moved = []
         problems = []
         for job in pending:
+            if self.stop_event is not None and self.stop_event.is_set():
+                break
             path = preferences.movies_directory if job["kind"] == "movie" else preferences.series_directory
             if not path:
                 continue
@@ -182,19 +260,20 @@ class Organizer:
                     continue
                 if info.get("hash", "").lower() != file_hash:
                     continue
+                # El bloqueo de archivo coordina los traslados sin retener una transacción SQLite durante la copia.
+                destination = self.organize_file(path, job, info)
                 with closing(self.connect()) as connection, connection:
-                    connection.execute("BEGIN IMMEDIATE")
-                    current = connection.execute(
-                        "SELECT moved FROM transfers WHERE server=? AND hash=?", (server, file_hash),
-                    ).fetchone()
-                    if current is None or current["moved"]:
-                        continue
-                    destination = self.organize_file(path, job, info)
                     connection.execute(
                         "UPDATE transfers SET moved=?, problem='' WHERE server=? AND hash=?",
                         (str(destination), server, file_hash),
                     )
                 moved.append(destination.name)
+                self.incorporated.put((server, file_hash, path, LibraryEntry(
+                    job["kind"], job["title"], destination, job["year"], job["season"],
+                    job["episode"], video_resolution(destination.stem),
+                )))
+            except OperationCancelled:
+                break
             except (OSError, ServiceError, ValueError) as error:
                 message = str(error) if isinstance(error, ServiceError) else describe_error(error)
                 if message != job["problem"]:
@@ -230,5 +309,24 @@ class Organizer:
             return destination
         if destination.exists() or destination.is_symlink():
             raise FileExistsError(destination)
-        move_file(source, destination, details)
+        started = time.monotonic()
+
+        def report_progress(copied):
+            elapsed = time.monotonic() - started
+            speed = copied / elapsed if copied and elapsed >= 1 else None
+            remaining = max(details.st_size - copied, 0)
+            self.moving = job["server"], job["hash"], {
+                "name": destination.name,
+                "status": "moving",
+                "size_bytes": details.st_size,
+                "progress": {"percent": 100 * copied / details.st_size if details.st_size else 0},
+                "speed_bytes_per_second": speed,
+                "remaining_seconds": remaining / speed if speed and remaining else None,
+            }
+
+        report_progress(0)
+        try:
+            move_file(source, destination, details, self.stop_event, report_progress)
+        finally:
+            self.moving = None
         return destination

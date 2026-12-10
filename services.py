@@ -3,6 +3,7 @@ import re
 import time
 import unicodedata
 from pathlib import PurePath
+from threading import Lock
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -13,6 +14,16 @@ class ServiceError(Exception):
         super().__init__(message)
         self.status = status
         self.reason = reason
+
+
+class OperationCancelled(ServiceError):
+    def __init__(self):
+        super().__init__("Operación interrumpida al cerrar MuleHub.")
+
+
+def check_cancelled(event):
+    if event is not None and event.is_set():
+        raise OperationCancelled()
 
 
 VIDEO_EXTENSIONS = {".mkv", ".mp4", ".avi", ".mov", ".webm", ".m4v", ".wmv"}
@@ -65,17 +76,27 @@ def request(url, token="", body=None, method=None, binary=False):
 
 
 class Catalog:
-    def __init__(self, token):
+    def __init__(self, token, stop_event=None):
         if not token:
             raise ServiceError("Introduce el token de lectura de TMDB.")
         self.token = token
+        self.stop_event = stop_event
 
     def get(self, path, **params):
+        check_cancelled(self.stop_event)
         query = urlencode({"language": "es-ES", **params})
         return request(f"https://api.themoviedb.org/3/{path}?{query}", self.token)
 
     def search(self, query):
         return self.media("search/multi", query=query)
+
+    def find_exact(self, kind, name, release_year):
+        matches = {}
+        for item in self.search(name):
+            if (item["media_type"] == kind and normalize(name) in titles(item)
+                    and (not release_year or year(item) == release_year)):
+                matches[item["id"]] = item
+        return next(iter(matches.values())) if len(matches) == 1 else None
 
     def shelves(self, kind):
         trending = self.media(f"trending/{kind or 'all'}/week")
@@ -133,8 +154,12 @@ EPISODE_MARKER = re.compile(
 
 def episode_queries(variant, episode):
     season, number = episode
+    canonical = f"s{season:02}e{number:02}"
+    if len(variant.split()) > 4:
+        # Con títulos largos, la expansión de alias del episodio agota el límite de aMule.
+        return f"{variant} {canonical}", variant
     markers = dict.fromkeys((
-        f"s{season:02}e{number:02}", f"s{season}e{number}",
+        canonical, f"s{season}e{number}",
         f"{season}x{number:02}", f"{season}x{number}",
         f"t{season:02}e{number:02}", f"t{season:02}c{number:02}",
     ))
@@ -158,7 +183,25 @@ def advertised_names(rows):
             }
 
 
-def ranked_results(rows, item, episode=None, language="", resolution="1080p"):
+SPANISH_TAGS = {"castellano", "espanol", "spanish", "spa", "esp", "cast", "latino", "latam"}
+SUBTITLE_TAGS = {"sub", "subs", "subtitulos", "subtitles", "subtitulado", "subbed"}
+
+
+def matches_language(suffix, language):
+    preferred = normalize(language)
+    if preferred in SPANISH_TAGS | {"es"}:
+        words = suffix.split()
+        return any(
+            word in SPANISH_TAGS
+            and (index == 0 or words[index - 1] not in SUBTITLE_TAGS)
+            and (index + 1 == len(words) or words[index + 1] not in SUBTITLE_TAGS)
+            for index, word in enumerate(words)
+        )
+    return bool(preferred and f" {preferred} " in f" {suffix} ")
+
+
+def ranked_results(rows, item, episode=None, language="", resolution="1080p", *,
+                   require_language=False, allow_redownload=False):
     candidates = []
     title_variants = titles(item)
     for row in advertised_names(rows):
@@ -167,7 +210,7 @@ def ranked_results(rows, item, episode=None, language="", resolution="1080p"):
         if (
             PurePath(name).suffix.lower() not in VIDEO_EXTENSIONS
             or not re.fullmatch(r"[a-fA-F0-9]{32}", row["hash"])
-            or row.get("already_downloaded")
+            or (row.get("already_downloaded") and not allow_redownload)
             or row["size_bytes"] < 20 * 1024**2
             or {"sample", "trailer", "teaser"} & set(stem.split())
         ):
@@ -187,10 +230,12 @@ def ranked_results(rows, item, episode=None, language="", resolution="1080p"):
         sources = row["sources"]
         if sources["total"] < 1:
             continue
-        language_match = bool(language and f" {normalize(language)} " in f" {stem} ")
+        language_match = matches_language(suffix, language)
+        if require_language and not language_match:
+            continue
         score = (
-            sources["complete"] > 0,
             language_match,
+            sources["complete"] > 0,
             resolution in stem.split(),
             sources["complete"],
             sources["total"],
@@ -219,7 +264,12 @@ def validate_mule_url(url):
 
 
 class Mule:
-    def __init__(self, url, password):
+    blocked_sources = {}
+    blocked_lock = Lock()
+
+    def __init__(self, url, password, stop_event=None):
+        self.stop_event = stop_event
+        check_cancelled(stop_event)
         validate_mule_url(url)
         if not password:
             raise ServiceError("Introduce la contraseña de administrador de amuleapi.")
@@ -230,13 +280,74 @@ class Mule:
         self.token = session["token"]
 
     def call(self, path, body=None, method=None):
-        return request(self.base + path, self.token, body, method)
+        check_cancelled(self.stop_event)
+        try:
+            return request(self.base + path, self.token, body, method)
+        except ServiceError as error:
+            if error.reason or error.status != 400:
+                raise
+            operation = ("añadir a la cola" if path.endswith("/download")
+                         else "iniciar la búsqueda" if path == "search"
+                         else "consultar los resultados" if path.split("?", 1)[0].endswith("/results")
+                         else "detener la búsqueda" if path.endswith("/stop") else "")
+            if not operation:
+                raise
+            raise ServiceError(f"aMule rechazó la operación «{operation}» (HTTP 400).", 400, operation) from None
 
     def downloads(self):
         return self.call("downloads?status=all")["downloads"]
 
+    def downloads_with_connectivity(self):
+        rows = self.downloads()
+        for row in rows:
+            file_hash = row["hash"].lower()
+            key = self.base, file_hash
+            sources = row.get("sources") or {}
+            if row.get("status") == "completed" or row.get("speed_bytes_per_second") or sources.get("transferring"):
+                with self.blocked_lock:
+                    self.blocked_sources.pop(key, None)
+                continue
+            if row.get("status") not in {"waiting", "downloading"} or not sources.get("total"):
+                continue
+            try:
+                details = self.call(f"downloads/{file_hash}/clients")
+            except ServiceError:
+                continue
+            clients = details.get("clients") or []
+            blocked = (
+                bool(clients) and len(clients) == details.get("total", len(clients))
+                and len(clients) >= sources["total"]
+                and all(client.get("download_state") == "low_to_low_ip" for client in clients)
+            )
+            with self.blocked_lock:
+                if blocked:
+                    self.blocked_sources[key] = time.monotonic() + 300
+                elif any(client.get("download_state") not in {None, "low_to_low_ip", "unknown"} for client in clients):
+                    self.blocked_sources.pop(key, None)
+            if blocked:
+                row["low_id_blocked"] = True
+        return rows
+
+    def exclude_blocked_sources(self, rows):
+        now = time.monotonic()
+        with self.blocked_lock:
+            keys = [key for key, until in self.blocked_sources.items() if until <= now]
+            for key in keys:
+                del self.blocked_sources[key]
+            blocked = {digest for server, digest in self.blocked_sources if server == self.base}
+        return [row for row in rows if row["hash"].lower() not in blocked]
+
     def search(self, query, network):
-        started = self.call("search", {"query": query, "type": network, "file_type": "video"})
+        try:
+            started = self.call("search", {"query": query, "type": network, "file_type": "video"})
+        except ServiceError as error:
+            if error.status == 400 and error.reason != "complex_search":
+                disconnected = self.disconnected_search_network(network)
+                if disconnected:
+                    raise ServiceError(
+                        f"aMule aún no está conectado a {disconnected}.", 503, "network_disconnected",
+                    ) from None
+            raise
         path = f"search/{int(started['search_id'])}"
         deadline = time.monotonic() + 50
         while True:
@@ -247,7 +358,11 @@ class Mule:
                 self.call(path + "/stop", method="POST")
                 snapshot = self.call(path + "/results?limit=500")
                 break
-            time.sleep(2)
+            if self.stop_event is None:
+                time.sleep(2)
+            else:
+                self.stop_event.wait(2)
+                check_cancelled(self.stop_event)
         results = snapshot["results"]
         while results and len(results) < snapshot.get("total", len(results)):
             page = self.call(f"{path}/results?limit=500&offset={len(results)}")["results"]
@@ -256,7 +371,20 @@ class Mule:
             results.extend(page)
         return results
 
-    def find_media(self, item, episode, network, language, resolution):
+    def disconnected_search_network(self, network):
+        try:
+            status = self.call("status")
+        except ServiceError:
+            return ""
+        names = {"global": ("ed2k",), "local": ("ed2k",), "kad": ("kad",), "all": ("ed2k", "kad")}
+        required = names.get(network, ())
+        states = [(status.get(name) or {}).get("state") for name in required]
+        if states and all(state in {"disconnected", "connecting", "stopped"} for state in states):
+            return " o ".join("eD2k" if name == "ed2k" else "Kad" for name in required)
+        return ""
+
+    def find_media(self, item, episode, network, language, resolution, *,
+                   exclude=(), require_language=False, allow_redownload=False):
         variants = titles(item)
         if episode is None:
             queries = [(f"{variant} {year(item)}".strip(),) for variant in variants]
@@ -279,7 +407,11 @@ class Mule:
                     elif episode is None and year(item):
                         simpler += f" {year(item)}"
                     rows.extend(self.search(simpler, network))
-            ranked = ranked_results(rows, item, episode, language, resolution)
+            eligible = [row for row in rows if row["hash"].lower() not in exclude]
+            ranked = ranked_results(
+                self.exclude_blocked_sources(eligible), item, episode, language, resolution,
+                require_language=require_language, allow_redownload=allow_redownload,
+            )
             if ranked and ranked[0]["sources"]["complete"] > 0:
                 break
         return ranked
@@ -289,3 +421,8 @@ class Mule:
             raise ServiceError("El identificador del archivo no es válido.")
         body = {"ecid": ecid} if ecid is not None else {}
         self.call(f"search/results/{file_hash}/download", body)
+
+    def cancel_download(self, file_hash):
+        if not re.fullmatch(r"[a-fA-F0-9]{32}", file_hash):
+            raise ServiceError("El identificador del archivo no es válido.")
+        self.call(f"downloads/{file_hash}", method="DELETE")
