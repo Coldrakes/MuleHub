@@ -1,26 +1,29 @@
 import json
+import signal
 import sys
 import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
 from html import escape
 from pathlib import Path
+from threading import Event, Thread
 
 from PySide6.QtCore import QRectF, QSize, QStandardPaths, QTimer, Qt
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
-    QApplication, QButtonGroup, QComboBox, QDialog, QHBoxLayout, QLabel, QLineEdit,
+    QApplication, QButtonGroup, QComboBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
     QListView, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QScrollArea,
     QSizePolicy, QStackedWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from automatic_requests import AutomaticRequests
 from diagnostics import configure_diagnostics, describe_error, record_error
-from library import LibraryInventory, available_resolutions, published_episodes, resolve_library_series, scan_libraries, series_status
+from library import LibraryInventory, LibraryScan, available_resolutions, identify, published_episodes, resolve_library_series, scan_libraries, series_status
 from media_detail import MediaPage, SeriesPage, image_path, portrait_icon
 from organizer import Organizer
-from preferences import OptionsDialog, PreferenceStore
-from services import Catalog, Mule, ServiceError, normalize, request, title, year
+from preferences import OptionsPage, PreferenceStore
+from requests_view import TransferTable, compact_table, table_item
+from services import Catalog, Mule, ServiceError, normalize, request, title, titles, year
 
 
 VERSION = "0.0.6-alpha"
@@ -123,6 +126,8 @@ class CarouselView(QListWidget):
         event.ignore()
 
 
+
+
 class Window(QWidget):
     def __init__(self):
         super().__init__()
@@ -130,32 +135,43 @@ class Window(QWidget):
         self.resize(1240, 800)
         self.setMinimumSize(480, 440)
         self.setStyleSheet(Path(__file__).with_name("catalog.qss").read_text(encoding="utf-8"))
+        self.stop_event = Event()
+        self.workers_stopped = Event()
         self.executor = ThreadPoolExecutor(max_workers=1)
         self.artwork_executor = ThreadPoolExecutor(max_workers=4)
         self.library_executor = ThreadPoolExecutor(max_workers=2)
+        self.metadata_executor = ThreadPoolExecutor(max_workers=2)
+        self.movie_metadata = {}
+        self.movie_metadata_jobs = {}
         self.library_scan_executor = ThreadPoolExecutor(max_workers=1)
         self.organizer_executor = ThreadPoolExecutor(max_workers=1)
         data = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.GenericDataLocation)
         data_directory = Path(data) / "MuleHub"
         configure_diagnostics(data_directory)
-        self.organizer = Organizer(data_directory / "transfers.sqlite3")
-        self.automatic = AutomaticRequests(data_directory / "requests.sqlite3", self.organizer)
+        self.organizer = Organizer(data_directory / "transfers.sqlite3", self.stop_event)
+        self.automatic = AutomaticRequests(self.organizer, self.stop_event)
         self.automatic_executor = ThreadPoolExecutor(max_workers=1)
         self.manual_executor = ThreadPoolExecutor(max_workers=1)
         self.manual_requests = {}
         self.automatic_job = None
         self.next_automatic_check = 0
+        self.next_blocked_check = 0
         self.automatic_rows_rendered = None
         self.queue_executor = ThreadPoolExecutor(max_workers=1)
+        self.shutdown_timer = QTimer(self)
+        self.shutdown_timer.setInterval(100)
+        self.shutdown_timer.timeout.connect(self.finish_shutdown)
         self.queue_job = None
         self.queue_server = None
         self.queue_rows = {}
+        self.shown_move = None
         self.next_queue_check = 0
         self.organizer_job = None
         self.next_organization = 0
         self.organization_requested = False
         self.inventory = LibraryInventory()
         self.library_result = None
+        self.library_additions = {}
         self.library_job = None
         self.library_scan_locations = ()
         self.library_refresh_pending = False
@@ -240,6 +256,8 @@ class Window(QWidget):
             self.nav_labels[kind] = label
             self.nav_buttons[kind] = button
             if kind == "settings":
+                button.setCheckable(True)
+                self.navigation.addButton(button)
                 button.clicked.connect(self.show_options)
             else:
                 button.setCheckable(True)
@@ -281,6 +299,26 @@ class Window(QWidget):
         search_layout.addWidget(heading)
         search_layout.addWidget(self.results, 1)
         self.pages.addWidget(self.search_page)
+        self.available_page = QWidget()
+        available_layout = QVBoxLayout(self.available_page)
+        available_layout.setContentsMargins(0, 0, 0, 0)
+        available_heading = QLabel("Biblioteca")
+        available_heading.setObjectName("sectionTitle")
+        self.library_selector = QComboBox()
+        self.library_selector.setAccessibleName("Tipo de contenido de la biblioteca")
+        self.library_selector.addItem("Películas", "movie")
+        self.library_selector.addItem("Series", "tv")
+        self.library_selector.currentIndexChanged.connect(self.show_available)
+        self.library_totals = QLabel()
+        self.library_totals.setObjectName("muted")
+        available_header = QHBoxLayout()
+        available_header.addWidget(available_heading, 1)
+        available_header.addWidget(self.library_selector)
+        self.available_results = self.make_card_view("Títulos disponibles")
+        available_layout.addLayout(available_header)
+        available_layout.addWidget(self.library_totals)
+        available_layout.addWidget(self.available_results, 1)
+        self.pages.addWidget(self.available_page)
         self.return_page = self.catalog_page
 
         self.queue_page = QWidget()
@@ -293,44 +331,55 @@ class Window(QWidget):
         refresh.clicked.connect(self.show_queue)
         queue_header.addWidget(queue_heading, 1)
         queue_header.addWidget(refresh)
-        self.queue_list = QListWidget()
-        self.queue_list.setAccessibleName("Cola de descargas de aMule")
-        self.queue_list.setWordWrap(True)
         queue_layout.addLayout(queue_header)
         self.organization_status = QLabel()
         self.organization_status.setTextFormat(Qt.TextFormat.PlainText)
         self.organization_status.setWordWrap(True)
         self.organization_status.setObjectName("muted")
         queue_layout.addWidget(self.organization_status)
-        self.automatic_heading = QLabel("Búsquedas en segundo plano")
+        self.automatic_heading = QLabel("Peticiones de búsqueda")
         self.automatic_heading.setObjectName("muted")
-        self.automatic_list = QListWidget()
-        self.automatic_list.setAccessibleName("Solicitudes automáticas")
-        self.automatic_list.setWordWrap(True)
-        self.automatic_list.currentItemChanged.connect(self.update_review_button)
+        self.batch_summary = QLabel()
+        self.batch_summary.setTextFormat(Qt.TextFormat.PlainText)
+        self.batch_summary.setWordWrap(True)
+        self.batch_summary.hide()
+        self.search_table = compact_table(("Título", "Estado", "Detalle"), "Peticiones de búsqueda")
+        self.search_table.horizontalHeader().setSectionResizeMode(2, self.search_table.horizontalHeader().ResizeMode.Stretch)
+        self.search_table.currentItemChanged.connect(self.update_review_button)
         self.review_button = QPushButton("Revisar resultados")
         self.review_button.setEnabled(False)
         self.review_button.clicked.connect(self.review_manual_search)
         queue_layout.addWidget(self.automatic_heading)
-        queue_layout.addWidget(self.automatic_list, 1)
+        queue_layout.addWidget(self.batch_summary)
+        queue_layout.addWidget(self.search_table)
         queue_layout.addWidget(self.review_button, alignment=Qt.AlignmentFlag.AlignLeft)
-        queue_layout.addWidget(QLabel("Cola de aMule"))
-        queue_layout.addWidget(self.queue_list, 1)
+        self.download_heading = QLabel("Descargas de aMule · Actualización cada minuto")
+        self.download_heading.setObjectName("muted")
+        download_header = QHBoxLayout()
+        download_header.addWidget(self.download_heading, 1)
+        self.scan_download_button = QPushButton("Escanear fichero")
+        self.scan_download_button.setEnabled(False)
+        self.scan_download_button.clicked.connect(self.scan_completed_download)
+        download_header.addWidget(self.scan_download_button)
+        queue_layout.addLayout(download_header)
+        self.download_table = TransferTable()
+        self.download_table.itemSelectionChanged.connect(self.update_scan_download_button)
+        queue_layout.addWidget(self.download_table, 1)
         self.pages.addWidget(self.queue_page)
 
-        self.library_page = QWidget()
-        library_layout = QVBoxLayout(self.library_page)
+        self.scan_panel = QWidget(self)
+        self.scan_panel.hide()
+        library_layout = QVBoxLayout(self.scan_panel)
         library_layout.setContentsMargins(0, 0, 0, 0)
         library_header = QHBoxLayout()
-        library_heading = QLabel("Biblioteca local")
+        library_heading = QLabel("Escaneo de la biblioteca")
         library_heading.setObjectName("sectionTitle")
         library_header.addWidget(library_heading, 1)
         scan = QPushButton("Escanear")
         scan.clicked.connect(self.rescan_library)
         library_header.addWidget(scan)
-        configure = QPushButton("Cambiar carpetas")
-        configure.clicked.connect(self.show_options)
-        library_header.addWidget(configure)
+        self.scan_status = QLabel()
+        self.scan_status.setWordWrap(True)
         self.verify_series_button = QPushButton("Comprobar serie")
         self.verify_series_button.setToolTip("Consultar en TMDB el título de la serie seleccionada")
         self.verify_series_button.clicked.connect(self.verify_library_series)
@@ -346,9 +395,12 @@ class Window(QWidget):
         self.library_tree.currentItemChanged.connect(self.update_verify_button)
         library_layout.addLayout(library_header)
         library_layout.addWidget(self.library_path)
+        library_layout.addWidget(self.scan_status)
         library_layout.addWidget(self.verify_series_button, alignment=Qt.AlignmentFlag.AlignLeft)
         library_layout.addWidget(self.library_tree, 1)
-        self.pages.addWidget(self.library_page)
+        self.settings_page = OptionsPage(self, self.preferences, self.store, self.scan_panel)
+        self.settings_page.saved.connect(self.apply_preferences)
+        self.pages.addWidget(self.settings_page)
 
         self.cast_view = self.make_card_view("Reparto", horizontal=True, interactive=False)
         self.cast_view.setIconSize(QSize(104, 104))
@@ -400,9 +452,10 @@ class Window(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.controls)
         self.update_layout()
+        self.organizer_timer.start()
+        self.request_organization()
         if self.preferences.library_locations:
             self.scan_local_library()
-        self.organizer_timer.start()
         self.automatic_timer.start()
         if self.preferences.catalog_token:
             QTimer.singleShot(0, lambda: self.load_catalog(""))
@@ -439,47 +492,50 @@ class Window(QWidget):
         if self.poster_width != width:
             self.poster_width = width
             self.size_cards(self.results)
+            self.size_cards(self.available_results)
             self.size_cards(self.recommendations)
             for view in self.shelves:
                 self.size_cards(view)
 
     def show_options(self):
-        dialog = OptionsDialog(self, self.preferences, self.store)
-        if dialog.exec() == QDialog.DialogCode.Accepted:
-            token_changed = self.preferences.catalog_token != dialog.preferences.catalog_token
-            library_changed = self.preferences.library_locations != dialog.preferences.library_locations
-            self.preferences = dialog.preferences
-            self.series_page.set_automatic(self.preferences.auto_download)
-            self.next_automatic_check = 0
-            if self.pages.currentWidget() == self.queue_page:
-                self.render_automatic_requests()
-                self.next_queue_check = 0
-            self.next_organization = 0
-            self.status.setText("Ajustes guardados.")
-            if token_changed or not self.shelves:
-                self.catalog_pages.clear()
-                if token_changed:
-                    self.coverage = {key: value for key, value in self.coverage.items() if value is not None}
-                    self.refresh_availability()
-                if self.preferences.catalog_token and self.pages.currentWidget() != self.library_page:
-                    self.load_catalog(self.kind)
-            if library_changed:
-                self.scan_local_library()
-                if self.pages.currentWidget() == self.library_page:
-                    self.render_library()
+        self.kind = ""
+        self.nav_buttons["settings"].setChecked(True)
+        self.pages.setCurrentWidget(self.settings_page)
+        self.status.clear()
+        self.render_library()
+
+    def apply_preferences(self, preferences):
+        token_changed = self.preferences.catalog_token != preferences.catalog_token
+        library_changed = self.preferences.library_locations != preferences.library_locations
+        self.preferences = preferences
+        self.series_page.set_automatic(preferences.auto_download)
+        self.next_automatic_check = 0
+        self.next_queue_check = 0
+        self.next_organization = 0
+        if token_changed:
+            self.catalog_pages.clear()
+            for job in self.movie_metadata_jobs.values():
+                job.cancel()
+            self.movie_metadata_jobs.clear()
+            self.movie_metadata.clear()
+            self.coverage = {key: value for key, value in self.coverage.items() if value is not None}
+            self.refresh_availability()
+        if library_changed:
+            self.scan_local_library()
+            self.render_library()
 
     def show_library(self):
         self.kind = ""
         self.nav_buttons["library"].setChecked(True)
-        self.pages.setCurrentWidget(self.library_page)
+        self.query.clear()
         if self.library_result is None and self.library_job is None and self.preferences.library_locations:
             self.scan_local_library()
-        self.render_library()
+        self.show_available()
 
     def scan_local_library(self):
         locations = self.preferences.library_locations
         new_locations = locations != self.library_scan_locations
-        if self.library_job is not None and not self.library_job.done():
+        if self.library_job is not None:
             if not new_locations:
                 # El escaneo en curso pudo empezar antes de que terminara el traslado.
                 self.library_refresh_pending = True
@@ -487,11 +543,12 @@ class Window(QWidget):
             self.library_job.cancel()
         if new_locations:
             self.library_result = None
+            self.library_additions.clear()
             self.inventory = LibraryInventory()
         self.library_error = ""
         self.library_scan_locations = locations
         self.library_refresh_pending = False
-        self.library_job = self.library_scan_executor.submit(scan_libraries, locations) if locations else None
+        self.library_job = self.library_scan_executor.submit(scan_libraries, locations, self.stop_event) if locations else None
         if self.library_job is not None:
             self.library_timer.start()
         if new_locations:
@@ -503,25 +560,27 @@ class Window(QWidget):
             return
         self.scan_local_library()
         self.request_organization()
-        self.status.setText("Escaneando la biblioteca local…")
+        self.scan_status.setText("Escaneando la biblioteca local…")
 
     def update_library(self):
         changed = False
         if self.library_job is not None and self.library_job.done():
             job = self.library_job
             self.library_job = None
-            if self.library_refresh_pending:
+            refresh_pending = self.library_refresh_pending
+            try:
+                self.apply_library_entries(job.result(), self.library_additions.values())
+            except (ServiceError, OSError, ValueError, RuntimeError) as error:
+                record_error("Escaneo de la biblioteca", error)
+                self.library_error = str(error) if isinstance(error, ServiceError) else describe_error(error)
+            self.library_additions.clear()
+            if self.pages.currentWidget() == self.settings_page:
+                self.render_library()
+            if self.pages.currentWidget() == self.available_page:
+                self.show_available()
+            changed = True
+            if refresh_pending:
                 self.scan_local_library()
-            else:
-                try:
-                    self.library_result = job.result()
-                    self.inventory = LibraryInventory(self.library_result.entries)
-                except (ServiceError, OSError, ValueError, RuntimeError) as error:
-                    record_error("Escaneo de la biblioteca", error)
-                    self.library_error = str(error) if isinstance(error, ServiceError) else describe_error(error)
-                if self.pages.currentWidget() == self.library_page:
-                    self.render_library()
-                changed = True
         for series_id, job in list(self.coverage_jobs.items()):
             if job.done():
                 del self.coverage_jobs[series_id]
@@ -532,7 +591,8 @@ class Window(QWidget):
                 changed = True
         if changed:
             self.refresh_availability()
-        if not (self.library_job or self.coverage_jobs):
+        self.update_available_movie_metadata()
+        if not (self.library_job or self.coverage_jobs or self.movie_metadata_jobs):
             self.library_timer.stop()
 
     def render_library(self):
@@ -542,11 +602,11 @@ class Window(QWidget):
         labels = {"movie": "Películas", "tv": "Series", "": "Biblioteca anterior"}
         self.library_path.setText("\n".join(f"{labels[kind]} · {path}" for path, kind in locations))
         if not locations:
-            self.status.setText("Elige las carpetas de películas y series en Ajustes.")
+            self.scan_status.setText("Guarda las carpetas de películas y series en General.")
         elif self.library_job is not None:
-            self.status.setText("Escaneando la biblioteca local…")
+            self.scan_status.setText("Escaneando la biblioteca local…")
         elif self.library_error:
-            self.status.setText(self.library_error)
+            self.scan_status.setText(self.library_error)
         elif self.library_result is not None:
             self.show_library_scan(self.library_result)
 
@@ -588,7 +648,7 @@ class Window(QWidget):
             f"{counts['movie']} archivos de película · {len(shows)} series · "
             f"{counts['tv']} episodios · {counts['unknown']} por revisar."
         )
-        self.status.setText(f"{summary} Carpetas inaccesibles: {result.unreadable}." if result.unreadable else summary)
+        self.scan_status.setText(f"{summary} Carpetas inaccesibles: {result.unreadable}." if result.unreadable else summary)
         self.update_library_markers()
 
     def update_verify_button(self):
@@ -600,18 +660,18 @@ class Window(QWidget):
         selected = item.data(0, Qt.ItemDataRole.UserRole) if item else None
         token = self.preferences.catalog_token
         if not token:
-            self.status.setText("Configura el token de lectura de TMDB en Ajustes.")
+            self.scan_status.setText("Configura el token de lectura de TMDB en General.")
             return
         if selected:
             name, release_year = selected
             key = normalize(name), release_year
             known_id = self.library_series.get(key)
             if known_id in self.coverage_jobs:
-                self.status.setText("La serie ya se está comprobando.")
+                self.scan_status.setText("La serie ya se está comprobando.")
                 return
 
             def verify():
-                catalog = Catalog(token)
+                catalog = Catalog(token, self.stop_event)
                 series_id = known_id or resolve_library_series(catalog, name, release_year)
                 return series_id, published_episodes(catalog, series_id)
 
@@ -620,9 +680,9 @@ class Window(QWidget):
                 self.library_series[key] = series_id
                 self.coverage[series_id] = expected
                 self.refresh_availability()
-                self.status.setText("Comprobación de episodios terminada." if expected else "TMDB no proporciona episodios emitidos suficientes.")
+                self.scan_status.setText("Comprobación de episodios terminada." if expected else "TMDB no proporciona episodios emitidos suficientes.")
 
-            self.run("Comparando los episodios con TMDB…", verify, show_verified)
+            self.run("Comparando los episodios con TMDB…", verify, show_verified, status=self.scan_status)
 
     def update_library_markers(self):
         for key, (node, label) in self.library_nodes.items():
@@ -637,23 +697,29 @@ class Window(QWidget):
             state = "Comprobando…" if series_id in self.coverage_jobs else series_status(entries, self.coverage.get(series_id))
             node.setText(0, f"{label} · {state}")
 
-    def availability_for(self, item):
+    def availability_for(self, item, *, check_seasons=False):
         matching = self.inventory.matching(item)
-        if not matching:
+        if not matching and not check_seasons:
             return ""
         if item["media_type"] == "movie":
             return "Descargada"
         series_id = item.get("id")
+        if not series_id:
+            return "En biblioteca"
         for entry in matching:
             self.library_series[normalize(entry.title), entry.year] = series_id
         token = self.preferences.catalog_token
         if series_id and token and series_id not in self.coverage and series_id not in self.coverage_jobs:
-            self.coverage_jobs[series_id] = self.library_executor.submit(published_episodes, Catalog(token), series_id)
+            self.coverage_jobs[series_id] = self.library_executor.submit(
+                published_episodes, Catalog(token, self.stop_event), series_id,
+            )
             self.library_timer.start()
+        if not matching:
+            return ""
         return "Comprobando…" if series_id in self.coverage_jobs else series_status(matching, self.coverage.get(series_id))
 
     def refresh_availability(self):
-        for view in (self.results, self.recommendations, *self.shelves):
+        for view in (self.results, self.available_results, self.recommendations, *self.shelves):
             for index in range(view.count()):
                 card = view.item(index)
                 item = card.data(Qt.ItemDataRole.UserRole)
@@ -669,7 +735,7 @@ class Window(QWidget):
     def mark_detail_availability(self, item):
         is_movie = item["media_type"] == "movie"
         page = self.movie_page if is_movie else self.series_page
-        page.set_availability(self.availability_for(item))
+        page.set_availability(self.availability_for(item, check_seasons=not is_movie))
         matching = self.inventory.matching(item)
         if is_movie:
             page.set_resolution(available_resolutions(matching))
@@ -680,37 +746,112 @@ class Window(QWidget):
             self.series_page.set_episode_resolutions({
                 key: available_resolutions(entries) for key, entries in episodes.items()
             })
+            self.series_page.set_season_availability(self.coverage.get(item.get("id")) or ())
 
     def show_queue(self):
         self.kind = ""
         self.nav_buttons["queue"].setChecked(True)
         self.pages.setCurrentWidget(self.queue_page)
         self.render_automatic_requests()
+        self.render_downloads()
         self.next_queue_check = 0
         self.update_amule_queue()
 
-    def download_status(self, row):
-        states = {
-            "downloading": "Descargando", "waiting": "En espera", "hashing": "Verificando",
-            "allocating": "Reservando espacio", "paused": "En pausa", "stopped": "Detenida",
-            "completing": "Finalizando", "completed": "Completada", "erroneous": "Error",
-            "insufficient_disk": "Espacio insuficiente",
-        }
-        state = states.get(row.get("status"), "Estado desconocido")
-        percent = row.get("progress", {}).get("percent")
-        progress = f" · {percent:.0f} %" if isinstance(percent, (int, float)) else ""
-        return state + progress
-
-    def show_downloads(self, rows):
-        scroll = self.queue_list.verticalScrollBar().value()
-        self.queue_list.clear()
+    def show_downloads(self, rows, unassigned):
+        self.queue_rows = {}
         for row in rows:
-            label = f"{row['name']}\n{self.download_status(row)}"
-            item = QListWidgetItem(label)
-            item.setToolTip(escape(label).replace("\n", "<br>"))
-            self.queue_list.addItem(item)
-        self.queue_list.verticalScrollBar().setValue(scroll)
-        self.status.setText(f"Descargas en aMule: {len(rows)}." if rows else "La cola de aMule está vacía.")
+            digest = row["hash"].lower()
+            if digest in unassigned:
+                self.queue_rows[digest] = {**row, "status": "unassigned"}
+            elif row.get("status") != "completed":
+                self.queue_rows[digest] = row
+        self.render_downloads()
+        self.status.clear()
+
+    def render_downloads(self):
+        transfers = self.queue_rows.copy() if self.queue_server == self.preferences.mule_url else {}
+        moving = self.organizer.moving
+        if moving and moving[0] == self.preferences.mule_url.rstrip("/") + "/api/v1/":
+            _, digest, row = moving
+            transfers[digest] = row
+        self.shown_move = moving
+        self.download_table.update_transfers(transfers)
+        self.update_scan_download_button()
+        self.download_heading.setText(f"Descargas de aMule ({len(transfers)}) · Cola actualizada cada minuto")
+
+    def selected_download(self):
+        row = self.download_table.currentRow()
+        if 0 <= row < len(self.download_table.hashes) and self.download_table.selectedItems():
+            return self.download_table.hashes[row]
+        return ""
+
+    def update_scan_download_button(self):
+        digest = self.selected_download()
+        self.scan_download_button.setEnabled(self.queue_rows.get(digest, {}).get("status") == "unassigned")
+
+    def scan_completed_download(self):
+        digest = self.selected_download()
+        row = self.queue_rows.get(digest, {})
+        if row.get("status") != "unassigned":
+            return
+        detected = identify(Path(row["name"]), ())
+        query, ok = QInputDialog.getText(
+            self, "Escanear fichero", "Título de la película o serie en TMDB",
+            text=detected.title if detected and detected.kind != "unknown" else "",
+        )
+        if not ok or not query.strip():
+            return
+        preferences = self.preferences
+        self.run(
+            "Buscando títulos en TMDB…",
+            lambda: Catalog(preferences.catalog_token, self.stop_event).search(query.strip()),
+            lambda results: self.choose_download_assignment(preferences, digest, detected, results),
+        )
+
+    def choose_download_assignment(self, preferences, digest, detected, results):
+        if not results:
+            self.status.setText("TMDB no encontró títulos. Prueba con otro nombre.")
+            return
+        choices = [
+            f"{title(item)} ({year(item) or 'sin año'}) · "
+            f"{'Película' if item['media_type'] == 'movie' else 'Serie'} · TMDB {item['id']}"
+            for item in results
+        ]
+        selection, ok = QInputDialog.getItem(self, "Asignar descarga", "Película o serie", choices, editable=False)
+        if not ok:
+            return
+        item = results[choices.index(selection)]
+        episode = None
+        if item["media_type"] == "tv":
+            season, ok = QInputDialog.getInt(
+                self, "Asignar episodio", "Temporada", detected.season if detected and detected.season is not None else 1, 0,
+            )
+            if not ok:
+                return
+            number, ok = QInputDialog.getInt(
+                self, "Asignar episodio", "Episodio", (detected.episode if detected else None) or 1, 1,
+            )
+            if not ok:
+                return
+            episode = season, number
+
+        def assign():
+            if episode:
+                season, number = episode
+                episodes = Catalog(preferences.catalog_token, self.stop_event).get(
+                    f"tv/{item['id']}/season/{season}",
+                )["episodes"]
+                if not any(value["episode_number"] == number for value in episodes):
+                    raise ServiceError("El episodio seleccionado no existe en esa temporada.")
+            self.organizer.assign_completed(preferences, digest, item, episode)
+
+        def assigned(_result):
+            self.queue_rows.pop(digest, None)
+            self.render_downloads()
+            self.status.setText("Archivo asignado. Pendiente de trasladar a la biblioteca.")
+            self.request_organization()
+
+        self.run("Asignando el archivo a la biblioteca…", assign, assigned)
 
     def update_requests_page(self):
         self.update_manual_searches()
@@ -722,22 +863,21 @@ class Window(QWidget):
         preferences = self.preferences
         if self.queue_server != preferences.mule_url:
             self.queue_rows = {}
-            self.queue_list.clear()
+            self.download_table.update_transfers({})
         if self.queue_job is not None:
             if not self.queue_job.done():
                 return
             job = self.queue_job
             self.queue_job = None
-            self.next_queue_check = time.monotonic() + 10
+            self.next_queue_check = time.monotonic() + 60
             try:
-                server, rows = job.result()
-            except ServiceError as error:
-                self.status.setText(str(error))
+                server, rows, unassigned = job.result()
+            except (ServiceError, OSError, sqlite3.Error) as error:
+                self.status.setText(str(error) if isinstance(error, ServiceError) else describe_error(error))
                 return
             if server == preferences.mule_url:
                 self.queue_server = server
-                self.queue_rows = {row["hash"].lower(): row for row in rows}
-                self.show_downloads(rows)
+                self.show_downloads(rows, unassigned)
                 self.render_automatic_requests()
                 return
             self.next_queue_check = 0
@@ -746,53 +886,40 @@ class Window(QWidget):
             return
         if time.monotonic() >= self.next_queue_check:
             self.queue_server = preferences.mule_url
-            self.queue_job = self.queue_executor.submit(
-                lambda: (preferences.mule_url, Mule(preferences.mule_url, preferences.mule_password).downloads()),
-            )
+            self.queue_job = self.queue_executor.submit(self.read_download_queue, preferences)
+
+    def read_download_queue(self, preferences):
+        mule = Mule(preferences.mule_url, preferences.mule_password, self.stop_event)
+        rows = mule.downloads_with_connectivity()
+        return preferences.mule_url, rows, self.organizer.unassigned_downloads(mule.base, rows)
 
     def render_automatic_requests(self):
         labels = {
-            "pending": "Pendiente", "working": "Buscando", "queued": "Enviada a aMule",
-            "expanded": "Episodios preparados", "missing": "Sin resultados", "error": "Error",
-            "local": "Ya descargada",
+            "pending": ("Pendiente", "pending"), "working": ("Buscando", "active"),
+            "missing": ("Sin resultados", "pending"), "error": ("Error", "error"),
+            "replacing": ("Buscando alternativa", "active"),
         }
         try:
             requests = self.automatic.rows(self.preferences.mule_url)
-            moved = self.organizer.moved_files(self.preferences.mule_url) if requests else set()
         except (sqlite3.Error, OSError) as error:
             record_error("Lectura de solicitudes automáticas", error)
             self.automatic_heading.setText(describe_error(error))
             return
-        heading = "Búsquedas en segundo plano"
+        heading = "Peticiones de búsqueda"
         if not self.preferences.auto_download and any(row["state"] in {"pending", "working"} for row in requests):
             heading += " · En pausa en Ajustes"
-        self.automatic_heading.setText(heading)
-        active = self.queue_rows if self.queue_server == self.preferences.mule_url else {}
-        signature = tuple(
-            (
-                row["id"], row["state"], row["note"], row["hash"] in moved,
-                self.download_status(active[row["hash"]]) if row["hash"] in active else "",
-            )
-            for row in requests
-        )
-        manual_signature = tuple((key, entry["state"]) for key, entry in self.manual_requests.items())
-        signature = self.preferences.mule_url, signature, manual_signature
-        if signature == self.automatic_rows_rendered:
-            return
-        self.automatic_rows_rendered = signature
-        selected = self.automatic_list.currentItem()
-        selected_key = selected.data(Qt.ItemDataRole.UserRole) if selected else None
-        scroll = self.automatic_list.verticalScrollBar().value()
-        self.automatic_list.clear()
-        if not requests and not self.manual_requests:
-            self.automatic_list.addItem("Todavía no hay búsquedas.")
+        rows = []
+        server_prefix = self.preferences.mule_url + "|"
         for key, entry in reversed(self.manual_requests.items()):
-            item = QListWidgetItem(f"{entry['name']}\n{entry['state']}")
-            item.setData(Qt.ItemDataRole.UserRole, key)
-            self.automatic_list.addItem(item)
-            if selected_key == key:
-                self.automatic_list.setCurrentItem(item)
+            if not key.startswith(server_prefix) or entry.get("hash"):
+                continue
+            tone = entry.get("tone", "active")
+            state = "Error" if tone == "error" else "Para revisar" if entry.get("result") else "Búsqueda manual"
+            rows.append((key, entry["name"], state, entry["state"], tone))
         for request in requests:
+            request_state = request["state"]
+            if request_state not in labels:
+                continue
             item = json.loads(request["item"])
             name = title(item)
             if request["scope"] == "series":
@@ -801,19 +928,32 @@ class Window(QWidget):
                 name += f" · Temporada {request['season']}"
             elif request["episode"] >= 0:
                 name += f" · S{request['season']:02}E{request['episode']:02}"
-            state = labels[request["state"]]
-            if request["hash"] in moved:
-                state = "En la biblioteca"
-            elif request["hash"] in active and request["state"] == "queued":
-                state = self.download_status(active[request["hash"]])
-            if request["state"] == "working" and request["scope"] != "item":
-                state = "Consultando episodios en TMDB"
-            note = f" · {request['note']}" if request["note"] else ""
-            self.automatic_list.addItem(f"{name}\n{state}{note}")
-        self.automatic_list.verticalScrollBar().setValue(scroll)
+            state, tone = labels[request_state]
+            if request_state == "working" and request["scope"] != "item":
+                state = "Consultando TMDB"
+            rows.append((None, name, state, request["note"], tone))
+        self.automatic_heading.setText(f"{heading} ({len(rows)})")
+        if rows == self.automatic_rows_rendered:
+            return
+        self.automatic_rows_rendered = rows
+        selected_key, _ = self.selected_manual_search()
+        scroll = self.search_table.verticalScrollBar().value()
+        self.search_table.clearContents()
+        self.search_table.setRowCount(len(rows))
+        self.search_table.setFixedHeight(34 + min(6, max(1, len(rows))) * 31)
+        for index, (key, name, state, note, tone) in enumerate(rows):
+            item = table_item(name)
+            item.setData(Qt.ItemDataRole.UserRole, key)
+            self.search_table.setItem(index, 0, item)
+            self.search_table.setItem(index, 1, table_item(state, tone))
+            self.search_table.setItem(index, 2, table_item(note))
+            if key and key == selected_key:
+                self.search_table.setCurrentCell(index, 0)
+        self.search_table.verticalScrollBar().setValue(scroll)
+        self.update_review_button()
 
     def selected_manual_search(self):
-        item = self.automatic_list.currentItem()
+        item = self.search_table.item(self.search_table.currentRow(), 0)
         key = item.data(Qt.ItemDataRole.UserRole) if item else None
         return key, self.manual_requests.get(key)
 
@@ -838,13 +978,16 @@ class Window(QWidget):
                 result = future.result()
             except (ServiceError, OSError, KeyError, TypeError, ValueError) as error:
                 record_error("Búsqueda manual en aMule", error)
-                entry["state"] = str(error) if isinstance(error, ServiceError) else "No se pudo completar la búsqueda."
+                entry.update(
+                    state=str(error) if isinstance(error, ServiceError) else "No se pudo completar la búsqueda.",
+                    tone="error",
+                )
             else:
                 if result[1]:
                     entry["result"] = result
                     entry["state"] = f"{len(result[1])} resultados · Listos para revisar"
                 else:
-                    entry["state"] = "Sin coincidencias"
+                    entry.update(state="Sin coincidencias", tone="pending")
         if changed and self.pages.currentWidget() == self.queue_page:
             self.render_automatic_requests()
 
@@ -863,6 +1006,7 @@ class Window(QWidget):
             self.status.setText(describe_error(error))
             return
         self.status.setText("Solicitud registrada. Puedes seguirla en Solicitudes." if added else "La solicitud ya está registrada.")
+        self.batch_summary.hide()
         self.next_automatic_check = 0
         self.update_automatic_requests()
 
@@ -881,14 +1025,23 @@ class Window(QWidget):
                 self.automatic_heading.setText(describe_error(error))
                 processed = False
             self.next_automatic_check = 0 if processed else time.monotonic() + 5
+            while not self.automatic.notices.empty():
+                notice = self.automatic.notices.get_nowait()
+                self.batch_summary.setText(notice)
+                self.batch_summary.show()
+                if self.pages.currentWidget() != self.queue_page:
+                    self.status.setText(notice)
             if self.pages.currentWidget() == self.queue_page:
                 self.render_automatic_requests()
         preferences = self.preferences
-        if (preferences.auto_download and preferences.mule_password and self.automatic.database.is_file()
+        if (preferences.auto_download and preferences.mule_password
                 and self.library_job is None
                 and time.monotonic() >= self.next_automatic_check):
+            check_blocked = time.monotonic() >= self.next_blocked_check
+            if check_blocked:
+                self.next_blocked_check = time.monotonic() + 15
             self.automatic_job = self.automatic_executor.submit(
-                self.automatic.next_job, preferences, self.inventory,
+                self.automatic.next_job, preferences, self.inventory, check_blocked,
             )
 
     def show_credits(self):
@@ -901,12 +1054,13 @@ class Window(QWidget):
             dialog.setIconPixmap(logo.scaledToWidth(100, Qt.TransformationMode.SmoothTransformation))
         dialog.exec()
 
-    def run(self, message, work, callback):
-        if self.timer.isActive():
+    def run(self, message, work, callback, *, status=None):
+        if self.stop_event.is_set() or self.timer.isActive():
             return
         self.controls.setEnabled(False)
         self.operation = message.rstrip("…")
-        self.status.setText(message)
+        self.operation_status = self.status if status is None else status
+        self.operation_status.setText(message)
         self.callback = callback
         self.future = self.executor.submit(work)
         self.timer.start()
@@ -916,19 +1070,23 @@ class Window(QWidget):
             return
         self.timer.stop()
         self.controls.setEnabled(True)
-        self.status.clear()
+        status = self.operation_status
+        status.clear()
         try:
             self.callback(self.future.result())
         except ServiceError as error:
-            self.status.setText(str(error))
+            status.setText(str(error))
         except (OSError, sqlite3.Error) as error:
             record_error(self.operation, error)
-            self.status.setText(f"{self.operation}. {describe_error(error)}")
+            status.setText(f"{self.operation}. {describe_error(error)}")
         except (KeyError, TypeError, ValueError, AttributeError):
-            self.status.setText("La respuesta del servicio no tiene el formato esperado.")
+            status.setText("La respuesta del servicio no tiene el formato esperado.")
 
     def search_catalog(self):
         query = self.query.text().strip()
+        if self.pages.currentWidget() == self.available_page:
+            self.show_available()
+            return
         token = self.preferences.catalog_token
         if not token:
             self.status.setText("Configura el token de lectura de TMDB en Ajustes.")
@@ -936,7 +1094,7 @@ class Window(QWidget):
         if query:
             self.run(
                 "Buscando en TMDB…",
-                lambda: Catalog(token).search(query),
+                lambda: Catalog(token, self.stop_event).search(query),
                 self.show_results,
             )
         else:
@@ -948,6 +1106,7 @@ class Window(QWidget):
         self.nav_buttons[kind].setChecked(True)
         self.query.clear()
         if not token:
+            self.pages.setCurrentWidget(self.catalog_page)
             self.status.setText("Configura el token de lectura de TMDB en Ajustes.")
             return
         if kind in self.catalog_pages:
@@ -955,13 +1114,112 @@ class Window(QWidget):
         else:
             self.run(
                 "Cargando catálogo de TMDB…",
-                lambda: Catalog(token).shelves(kind),
+                lambda: Catalog(token, self.stop_event).shelves(kind),
                 lambda shelves: self.show_catalog(kind, shelves),
             )
 
     def show_catalog(self, kind, shelves):
         self.catalog_pages[kind] = shelves
         self.render_shelves(shelves)
+
+    def library_titles(self, kind):
+        known = {}
+        for shelves in self.catalog_pages.values():
+            for _, items in shelves:
+                for item in items:
+                    if item["media_type"] == kind:
+                        for alias in titles(item):
+                            known.setdefault(alias, {})[item["id"]] = item
+        if self.library_result:
+            found = {}
+            for entry in self.library_result.entries:
+                if entry.kind != kind:
+                    continue
+                name = normalize(entry.title)
+                candidates = [candidate for candidate in known.get(name, {}).values()
+                              if not entry.year or year(candidate) == entry.year]
+                if len(candidates) == 1:
+                    item = candidates[0]
+                    key = ("tmdb", item["id"])
+                else:
+                    item = {
+                        "media_type": kind,
+                        "title" if kind == "movie" else "name": entry.title,
+                        "release_date" if kind == "movie" else "first_air_date": entry.year,
+                    }
+                    key = (name, entry.year)
+                    if kind == "movie":
+                        item = self.movie_metadata.get(key) or item
+                        if item.get("id"):
+                            key = ("tmdb", item["id"])
+                found[key] = item
+            return sorted(found.values(), key=lambda item: normalize(title(item)))
+        return []
+
+    def show_available(self):
+        kind = self.library_selector.currentData()
+        query = normalize(self.query.text())
+        movies = self.library_titles("movie")
+        series = self.library_titles("tv")
+        self.library_totals.setText(f"Películas: {len(movies)} · Series: {len(series)}")
+        items = [item for item in (movies if kind == "movie" else series)
+                 if not query or any(query in variant for variant in titles(item))]
+        self.available_results.clear()
+        self.fill_cards(self.available_results, items)
+        if kind == "movie":
+            token = self.preferences.catalog_token
+            for item in items:
+                if token and not item.get("id"):
+                    key = normalize(title(item)), year(item)
+                    if key not in self.movie_metadata and key not in self.movie_metadata_jobs:
+                        self.movie_metadata_jobs[key] = self.metadata_executor.submit(
+                            Catalog(token, self.stop_event).find_exact, "movie", title(item), year(item),
+                        )
+            if self.movie_metadata_jobs:
+                self.library_timer.start()
+        self.pages.setCurrentWidget(self.available_page)
+        if self.library_job is not None:
+            self.status.setText("Escaneando la biblioteca local…")
+        elif not self.preferences.library_locations:
+            self.status.setText("Configura las carpetas de la biblioteca en Ajustes.")
+        elif self.library_error:
+            self.status.setText(self.library_error)
+        elif self.library_result and self.library_result.unreadable:
+            self.status.setText(f"Títulos disponibles: {len(items)} · Carpetas inaccesibles: {self.library_result.unreadable}.")
+        else:
+            self.status.setText(f"Títulos disponibles: {len(items)}." if items else "No hay títulos disponibles que coincidan.")
+
+    def update_available_movie_metadata(self):
+        completed = {}
+        for key, job in list(self.movie_metadata_jobs.items()):
+            if not job.done():
+                continue
+            del self.movie_metadata_jobs[key]
+            try:
+                item = job.result()
+            except (ServiceError, OSError, KeyError, TypeError, ValueError) as error:
+                record_error("Datos de películas disponibles", error)
+                item = None
+            self.movie_metadata[key] = item
+            if item:
+                completed[key] = item
+        if not completed:
+            return
+        for index in range(self.available_results.count()):
+            card = self.available_results.item(index)
+            local = card.data(Qt.ItemDataRole.UserRole)
+            if local["media_type"] != "movie" or local.get("id"):
+                continue
+            item = completed.get((normalize(title(local)), year(local)))
+            if item:
+                state = self.availability_for(item)
+                card.setText(f"{title(item)}\n{year(item) or 'Sin año'}")
+                card.setData(Qt.ItemDataRole.UserRole, item)
+                card.setData(AVAILABILITY_ROLE, state)
+                path = poster_path(item)
+                card.setIcon(poster_icon(self.artwork.get(path), "movie", state))
+                self.set_card_accessibility(card, item, state)
+                self.queue_artwork(path)
 
     def make_card_view(self, label, horizontal=False, interactive=True):
         view = CarouselView() if horizontal else QListWidget()
@@ -1100,7 +1358,7 @@ class Window(QWidget):
                     updated.add(path)
             except ServiceError:
                 continue
-        for view in (self.results, self.recommendations, *self.shelves):
+        for view in (self.results, self.available_results, self.recommendations, *self.shelves):
             for row in range(view.count()):
                 card = view.item(row)
                 item = card.data(Qt.ItemDataRole.UserRole)
@@ -1125,6 +1383,9 @@ class Window(QWidget):
         page.set_poster(self.queue_artwork(poster_path(item)))
 
     def back_to_catalog(self):
+        if self.return_page == self.available_page:
+            self.show_available()
+            return
         self.pages.setCurrentWidget(self.return_page)
         self.status.clear()
 
@@ -1136,11 +1397,34 @@ class Window(QWidget):
             self.return_page = current_page
         self.status.clear()
         item = card.data(Qt.ItemDataRole.UserRole)
+        if not item.get("id"):
+            self.show_local_title(item)
+            return
         page = self.movie_page if item["media_type"] == "movie" else self.series_page
-        if current_page == page and self.detail_item["id"] == item["id"]:
+        if current_page == page and self.detail_item.get("id") == item["id"]:
             return
         self.detail_item = item
         self.open_detail(item, page)
+
+    def show_local_title(self, item):
+        token = self.preferences.catalog_token
+        kind = item["media_type"]
+        page = self.movie_page if kind == "movie" else self.series_page
+
+        def display(match):
+            self.detail_item = match or item
+            self.open_detail(self.detail_item, page)
+
+        if token:
+            key = normalize(title(item)), year(item)
+            job = self.movie_metadata_jobs.get(key) if kind == "movie" else None
+
+            def lookup():
+                return job.result() if job else Catalog(token, self.stop_event).find_exact(kind, title(item), year(item))
+
+            self.run("Buscando la ficha en TMDB…", lookup, display)
+        else:
+            display(None)
 
     def open_detail(self, item, page):
         page.set_backdrop(b"")
@@ -1148,19 +1432,25 @@ class Window(QWidget):
         self.mark_detail_availability(item)
         self.show_poster(item)
         movie = item["media_type"] == "movie"
+        resolved = bool(item.get("id"))
         if movie:
+            page.download_button.setVisible(resolved)
             self.cast_view.clear()
             self.recommendations.clear()
             self.cast_section.hide()
             self.recommendations_section.hide()
         else:
             self.series_page.reset_seasons()
+            self.series_page.set_automatic(resolved and self.preferences.auto_download)
         self.pages.setCurrentWidget(page)
         page.verticalScrollBar().setValue(0)
+        if not resolved:
+            self.status.setText("Título de la biblioteca local sin ficha asociada en TMDB.")
+            return
         token = self.preferences.catalog_token
 
         def load():
-            details = Catalog(token).get(
+            details = Catalog(token, self.stop_event).get(
                 f"{item['media_type']}/{item['id']}",
                 append_to_response="credits,recommendations,videos" if movie else "videos",
             )
@@ -1179,11 +1469,12 @@ class Window(QWidget):
         item, backdrop = result
         self.detail_item = item
         page.show_media(item)
+        if page == self.series_page:
+            page.show_seasons(item.get("seasons", []))
         self.mark_detail_availability(item)
         page.set_backdrop(backdrop)
         self.show_poster(item)
         if page == self.series_page:
-            self.series_page.show_seasons(item.get("seasons", []))
             return
         cast = item.get("credits", {}).get("cast", [])[:18]
         for person in cast:
@@ -1208,7 +1499,7 @@ class Window(QWidget):
         token = self.preferences.catalog_token
         self.run(
             "Cargando episodios…",
-            lambda: Catalog(token).get(f"tv/{series_id}/season/{season}")["episodes"],
+            lambda: Catalog(token, self.stop_event).get(f"tv/{series_id}/season/{season}")["episodes"],
             lambda episodes: self.series_page.show_episodes(season, episodes),
         )
 
@@ -1224,11 +1515,20 @@ class Window(QWidget):
             self.status.setText("Configura la contraseña de amuleapi en Ajustes.")
             return
 
+        inventory = self.inventory
         def find():
-            mule = Mule(preferences.mule_url, preferences.mule_password)
+            if any((episode is None or (entry.season, entry.episode) == episode) and entry.path.is_file()
+                   for entry in inventory.matching(item)):
+                raise ServiceError("El archivo ya está en la biblioteca.")
+            mule = Mule(preferences.mule_url, preferences.mule_password, self.stop_event)
             marker = f"S{episode[0]:02}E{episode[1]:02}" if episode else year(item)
+            transfers = mule.downloads()
+            if episode in self.automatic.queued_media(preferences.mule_url, item, transfers):
+                raise ServiceError("El archivo ya está en la cola de aMule.")
             ranked = mule.find_media(
                 item, episode, preferences.network, preferences.language, preferences.resolution,
+                exclude={row["hash"].lower() for row in transfers if row.get("status") != "completed"},
+                allow_redownload=True,
             )
             return mule, ranked, marker, item, episode
 
@@ -1268,7 +1568,7 @@ class Window(QWidget):
     def enqueue(self, mule, row, item, episode, request_key=None):
         def finish(result):
             if request_key is not None:
-                self.manual_requests[request_key].update(state="Enviada a aMule", result=None)
+                self.manual_requests[request_key].update(state="Enviada a aMule", result=None, hash=row["hash"].lower())
                 self.render_automatic_requests()
             self.download_queued(result)
 
@@ -1286,7 +1586,40 @@ class Window(QWidget):
         self.organization_requested = True
         self.update_organization()
 
+    def apply_library_entries(self, scan, additions):
+        entries = {entry.path: entry for entry in scan.entries}
+        entries.update((entry.path, entry) for entry in additions)
+        self.library_result = LibraryScan(list(entries.values()), scan.unreadable)
+        self.inventory = LibraryInventory(self.library_result.entries)
+
+    def update_incorporated_files(self):
+        additions = {}
+        changed_queue = False
+        while not self.organizer.incorporated.empty():
+            server, digest, root, entry = self.organizer.incorporated.get_nowait()
+            if server == self.preferences.mule_url.rstrip("/") + "/api/v1/":
+                changed_queue |= self.queue_rows.pop(digest, None) is not None
+            if (root, entry.kind) in self.preferences.library_locations:
+                additions[entry.path] = entry
+        if self.pages.currentWidget() == self.queue_page and (
+            changed_queue or self.organizer.moving is not self.shown_move
+        ):
+            self.render_downloads()
+        if not additions:
+            return
+        if self.library_job is not None:
+            self.library_additions.update(additions)
+        self.apply_library_entries(self.library_result or LibraryScan([], 0), additions.values())
+        if self.pages.currentWidget() == self.settings_page:
+            self.render_library()
+        if self.pages.currentWidget() == self.available_page:
+            self.show_available()
+        self.refresh_availability()
+
     def update_organization(self):
+        if self.stop_event.is_set():
+            return
+        self.update_incorporated_files()
         if self.organizer_job is not None:
             if not self.organizer_job.done():
                 return
@@ -1301,9 +1634,7 @@ class Window(QWidget):
                 self.organization_status.setText(f"Organización automática. {detail}")
                 return
             if moved:
-                self.scan_local_library()
-                if self.pages.currentWidget() == self.library_page:
-                    self.status.setText("Traslado completo. Actualizando la biblioteca…")
+                self.update_incorporated_files()
                 self.organization_status.setText(f"Trasladados a la biblioteca: {', '.join(moved)}")
             if problems:
                 self.organization_status.setText("\n".join(problems))
@@ -1313,28 +1644,43 @@ class Window(QWidget):
             self.organizer_job = self.organizer_executor.submit(self.organizer.organize, self.preferences)
 
     def closeEvent(self, event):
-        if self.timer.isActive():
-            self.status.setText("Espera a que termine la operación para cerrar MuleHub.")
-            event.ignore()
+        if self.workers_stopped.is_set():
+            super().closeEvent(event)
             return
-        self.executor.shutdown(wait=False)
-        self.artwork_timer.stop()
-        self.artwork_executor.shutdown(wait=False, cancel_futures=True)
-        self.library_timer.stop()
-        self.library_executor.shutdown(wait=False, cancel_futures=True)
-        self.library_scan_executor.shutdown(wait=False, cancel_futures=True)
-        self.organizer_timer.stop()
-        self.organizer_executor.shutdown(wait=False, cancel_futures=True)
-        self.automatic_timer.stop()
-        self.automatic_executor.shutdown(wait=False, cancel_futures=True)
-        self.manual_executor.shutdown(wait=False, cancel_futures=True)
-        self.queue_executor.shutdown(wait=False, cancel_futures=True)
-        super().closeEvent(event)
+        event.ignore()
+        if self.stop_event.is_set():
+            return
+        self.stop_event.set()
+        self.controls.setEnabled(False)
+        self.status.setText("Cerrando MuleHub. Cancelando operaciones en segundo plano…")
+        for timer in (self.timer, self.artwork_timer, self.library_timer, self.organizer_timer, self.automatic_timer):
+            timer.stop()
+        executors = (
+            self.executor, self.artwork_executor, self.library_executor, self.metadata_executor,
+            self.library_scan_executor, self.organizer_executor, self.automatic_executor,
+            self.manual_executor, self.queue_executor,
+        )
+        for executor in executors:
+            executor.shutdown(wait=False, cancel_futures=True)
+
+        def wait_workers():
+            for executor in executors:
+                executor.shutdown(wait=True)
+            self.workers_stopped.set()
+
+        Thread(target=wait_workers, name="mulehub-shutdown").start()
+        self.shutdown_timer.start()
+
+    def finish_shutdown(self):
+        if self.workers_stopped.is_set():
+            self.shutdown_timer.stop()
+            self.close()
 
 
 if __name__ == "__main__":
     application = QApplication(sys.argv)
     application.setApplicationVersion(VERSION)
     window = Window()
+    signal.signal(signal.SIGINT, lambda _signal, _frame: QTimer.singleShot(0, window.close))
     window.show()
     sys.exit(application.exec())

@@ -5,10 +5,10 @@ from pathlib import Path
 
 from keyring.backends.Windows import WinVaultKeyring, pywintypes
 from keyring.errors import KeyringError
-from PySide6.QtCore import QDir, QSettings
+from PySide6.QtCore import QDir, QSettings, Signal
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout,
-    QLineEdit, QMessageBox, QPushButton,
+    QCheckBox, QComboBox, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout,
+    QLabel, QLineEdit, QPushButton, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from services import ServiceError, validate_mule_url
@@ -101,11 +101,11 @@ class PreferenceStore:
             raise ServiceError("Windows no pudo guardar las preferencias de la aplicación.")
 
 
-class OptionsDialog(QDialog):
-    def __init__(self, parent, preferences, store):
+class OptionsPage(QWidget):
+    saved = Signal(object)
+
+    def __init__(self, parent, preferences, store, scan_panel=None):
         super().__init__(parent)
-        self.setWindowTitle("Ajustes de MuleHub")
-        self.setMinimumWidth(470)
         self.preferences = preferences
         self.store = store
         self.token = QLineEdit(preferences.token)
@@ -132,8 +132,9 @@ class OptionsDialog(QDialog):
         buttons.button(QDialogButtonBox.StandardButton.Save).setText("Guardar")
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Cancelar")
         buttons.accepted.connect(self.save)
-        buttons.rejected.connect(self.reject)
-        layout = QFormLayout(self)
+        buttons.rejected.connect(self.reset_fields)
+        settings = QWidget()
+        layout = QFormLayout(settings)
         for label, field in (
             ("Token de lectura de TMDB", self.token), ("URL de aMule", self.url),
             ("Contraseña de amuleapi", self.password), ("Red", self.network),
@@ -150,7 +151,33 @@ class OptionsDialog(QDialog):
             browse.clicked.connect(lambda _checked, target=field, label=name: self.choose_directory(target, label))
             row.addWidget(browse)
             layout.addRow(name, row)
-        layout.addRow(buttons)
+        self.tabs = QTabWidget()
+        self.tabs.addTab(settings, "General")
+        if scan_panel is not None:
+            self.tabs.addTab(scan_panel, "Escaneo de la biblioteca")
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        heading = QLabel("Ajustes")
+        heading.setObjectName("sectionTitle")
+        outer.addWidget(heading)
+        outer.addWidget(self.tabs)
+        self.message = QLabel()
+        self.message.setWordWrap(True)
+        outer.addWidget(self.message)
+        outer.addWidget(buttons)
+
+    def reset_fields(self):
+        preferences = self.preferences
+        self.token.setText(preferences.token)
+        self.password.setText(preferences.password)
+        self.url.setText(preferences.url)
+        self.network.setCurrentText(preferences.network)
+        self.language.setText(preferences.language)
+        self.resolution.setCurrentText(preferences.resolution)
+        self.auto_download.setChecked(preferences.auto_download)
+        self.movies_directory.setText(preferences.movies_directory)
+        self.series_directory.setText(preferences.series_directory)
+        self.message.clear()
 
     def choose_directory(self, field, label):
         home = Path(QDir.homePath())
@@ -189,7 +216,8 @@ class OptionsDialog(QDialog):
                 raise ServiceError("Indica rutas absolutas para las carpetas de películas y series.")
             self.store.save(preferences, self.preferences)
         except ServiceError as error:
-            QMessageBox.warning(self, "Ajustes de MuleHub", str(error))
+            self.message.setText(str(error))
             return
         self.preferences = preferences
-        self.accept()
+        self.message.setText("Ajustes guardados.")
+        self.saved.emit(preferences)

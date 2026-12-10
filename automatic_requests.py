@@ -1,24 +1,33 @@
 import json
-import msvcrt
 import sqlite3
+import time
 from contextlib import closing
+from hashlib import sha256
+from pathlib import Path
+from queue import SimpleQueue
+from threading import Event
+from uuid import uuid4
 
 from diagnostics import describe_error, record_error
-from library import published_episodes, published_season
-from services import Catalog, Mule, ServiceError
+from library import identify, published_episodes, published_season
+from services import Catalog, Mule, OperationCancelled, ServiceError, normalize, title, titles, year
 
 
 ITEM_FIELDS = ("id", "media_type", "title", "name", "original_title", "original_name", "release_date", "first_air_date")
 
 
 class AutomaticRequests:
-    def __init__(self, database, organizer):
-        self.database = database
+    def __init__(self, organizer, stop_event=None):
         self.organizer = organizer
+        self.database = f"file:mulehub-{uuid4().hex}?mode=memory&cache=shared"
+        self.keeper = self.connect()
+        self.notices = SimpleQueue()
+        self.closed = Event() if stop_event is None else stop_event
+        self.without_sources_since = {}
+        self.without_progress_since = {}
 
     def connect(self):
-        self.database.parent.mkdir(parents=True, exist_ok=True)
-        connection = sqlite3.connect(self.database)
+        connection = sqlite3.connect(self.database, uri=True)
         connection.row_factory = sqlite3.Row
         connection.execute("""
             CREATE TABLE IF NOT EXISTS requests (
@@ -26,6 +35,13 @@ class AutomaticRequests:
                 scope TEXT NOT NULL, season INTEGER NOT NULL, episode INTEGER NOT NULL, item TEXT NOT NULL,
                 state TEXT NOT NULL DEFAULT 'pending', note TEXT NOT NULL DEFAULT '', hash TEXT NOT NULL DEFAULT '',
                 UNIQUE(server, kind, tmdb_id, scope, season, episode)
+            )
+        """)
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS replacements (
+                request_id INTEGER NOT NULL, blocked_hash TEXT NOT NULL, checked_at INTEGER NOT NULL,
+                candidate TEXT NOT NULL DEFAULT '', removed INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (request_id, blocked_hash)
             )
         """)
         return connection
@@ -36,38 +52,313 @@ class AutomaticRequests:
         else:
             number = -1
         snapshot = {key: item[key] for key in ITEM_FIELDS if key in item}
+        server = url.rstrip("/")
+        season = -1 if season is None else season
         with closing(self.connect()) as connection, connection:
-            return self.insert(connection, url.rstrip("/"), snapshot, scope, -1 if season is None else season, number)
+            return self.insert(connection, server, snapshot, scope, season, number)
 
     def insert(self, connection, server, item, scope, season, episode):
         change = connection.execute(
             """INSERT INTO requests (server, kind, tmdb_id, scope, season, episode, item)
                VALUES (?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(server, kind, tmdb_id, scope, season, episode) DO UPDATE SET state='pending', note=''
-               WHERE requests.state IN ('missing', 'error', 'local', 'expanded')""",
+               WHERE requests.state IN ('missing', 'error', 'queued')""",
             (server, item["media_type"], item["id"], scope, season, episode, json.dumps(item, ensure_ascii=False)),
         )
         return bool(change.rowcount)
 
     def rows(self, url):
-        if not self.database.is_file():
-            return []
         with closing(self.connect()) as connection:
             return connection.execute(
                 "SELECT * FROM requests WHERE server=? ORDER BY id DESC", (url.rstrip("/"),),
             ).fetchall()
 
-    def next_job(self, preferences, inventory):
-        if not self.database.is_file():
+    def next_job(self, preferences, inventory, check_blocked=False):
+        if self.closed.is_set():
             return False
-        with self.database.with_suffix(".lock").open("a+b") as lock:
-            lock.seek(0)
+        if check_blocked:
+            self.remove_completed(preferences)
+            if self.replace_blocked(preferences, inventory):
+                return True
+        return self.process(preferences, inventory)
+
+    def remove_completed(self, preferences):
+        url = preferences.mule_url
+        with closing(self.connect()) as connection:
+            tracked = connection.execute(
+                "SELECT id, hash FROM requests WHERE server=? AND state='queued'", (url.rstrip("/"),),
+            ).fetchall()
+        if not tracked:
+            return
+        try:
+            mule = Mule(url, preferences.mule_password, self.closed)
+            complete = {row["hash"].lower() for row in mule.downloads() if row.get("status") == "completed"}
+            complete.update(self.organizer.moved_downloads(url))
+        except OperationCancelled:
+            return
+        except ServiceError as error:
+            record_error("Comprobación de descargas completadas", error)
+            return
+        with closing(self.connect()) as connection, connection:
+            for job in tracked:
+                if job["hash"] in complete and connection.execute(
+                    "SELECT 1 FROM requests WHERE id=? AND hash=? AND state='queued'", (job["id"], job["hash"]),
+                ).fetchone():
+                    self.remove(connection, job["id"])
+
+    def remove(self, connection, request_id):
+        connection.execute("DELETE FROM replacements WHERE request_id=?", (request_id,))
+        connection.execute("DELETE FROM requests WHERE id=?", (request_id,))
+
+    def queued_media(self, url, item, transfers):
+        tracked = self.organizer.tracked_downloads(url)
+        aliases = set(titles(item))
+        release_year = year(item)
+        queued = {}
+        for row in transfers:
+            if row.get("status") == "completed":
+                continue
+            digest = row["hash"].lower()
+            entry = tracked.get(digest)
+            if entry is not None:
+                kind, name, actual_year, season, episode = (
+                    entry["kind"], entry["title"], entry["year"], entry["season"], entry["episode"],
+                )
+            else:
+                detected = identify(Path(row["name"]), ())
+                if detected is None:
+                    continue
+                kind, name, actual_year, season, episode = (
+                    detected.kind, detected.title, detected.year, detected.season, detected.episode,
+                )
+            if (kind == item["media_type"] and normalize(name) in aliases
+                    and not (actual_year and release_year and actual_year != release_year)):
+                queued[(season, episode) if kind == "tv" else None] = row
+        return queued
+
+    def replace_blocked(self, preferences, inventory):
+        server = preferences.mule_url.rstrip("/")
+        now = int(time.time())
+        tracked = self.organizer.tracked_downloads(preferences.mule_url)
+        if not tracked and not any(row["state"] in {"queued", "replacing"} for row in self.rows(server)):
+            return False
+        try:
+            mule = Mule(preferences.mule_url, preferences.mule_password, self.closed)
+            transfers = {row["hash"].lower(): row for row in mule.downloads_with_connectivity()}
+        except OperationCancelled:
+            return False
+        except ServiceError as error:
+            record_error("Consulta de fuentes bloqueadas", error)
+            self.without_progress_since.clear()
+            return False
+        for key in tuple(self.without_progress_since):
+            if key[0] == server and key[1] not in transfers:
+                self.without_progress_since.pop(key)
+        for digest, transfer in transfers.items():
+            self.needs_alternative(server, digest, transfer)
+        self.restore_tracked_downloads(server, tracked, transfers)
+        with closing(self.connect()) as connection:
+            jobs = connection.execute(
+                """SELECT requests.*, replacements.candidate, COALESCE(replacements.removed, 0) AS removed FROM requests
+                   LEFT JOIN replacements ON request_id=requests.id AND blocked_hash=requests.hash
+                   WHERE server=? AND (
+                       state='replacing' OR (state='queued' AND COALESCE(checked_at, 0) <= ?)
+                   ) ORDER BY id""", (server, now - 300),
+            ).fetchall()
+        if not jobs:
+            return False
+        for job in jobs:
+            old_hash = job["hash"]
+            original = transfers.get(old_hash, {})
+            candidate = job["candidate"]
+            if not (self.needs_alternative(server, old_hash, original)
+                    or job["state"] == "replacing" or candidate in transfers):
+                continue
             try:
-                # El bloqueo de Windows se libera automáticamente al cerrar el proceso.
-                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-            except OSError:
+                self.replace_one(preferences, inventory, mule, job, transfers, now, candidate)
+            except OperationCancelled:
                 return False
-            return self.process(preferences, inventory)
+            except (ServiceError, OSError, sqlite3.Error, KeyError, TypeError, ValueError) as error:
+                record_error("Sustitución de descarga bloqueada", error)
+                with closing(self.connect()) as connection:
+                    replacement = connection.execute(
+                        "SELECT removed, candidate FROM replacements WHERE request_id=? AND blocked_hash=?",
+                        (job["id"], old_hash),
+                    ).fetchone()
+                if replacement and (replacement["removed"] or replacement["candidate"]):
+                    self.update(job, "replacing", "Sustitución pendiente de reintento.")
+                else:
+                    self.update(job, "queued", "Se conserva la descarga anterior.")
+            return True
+        return False
+
+    def restore_tracked_downloads(self, server, tracked, transfers):
+        requests = self.rows(server)
+        known = {row["hash"] for row in requests if row["hash"]}
+        for digest, transfer in transfers.items():
+            saved = tracked.get(digest)
+            if not saved or digest in known or not self.needs_alternative(server, digest, transfer):
+                continue
+            kind = saved["kind"]
+            season = saved["season"] if kind == "tv" else -1
+            episode = saved["episode"] if kind == "tv" else -1
+            if kind == "tv" and (season is None or episode is None):
+                continue
+            identity = f"{kind}|{normalize(saved['title'])}|{saved['year']}"
+            # El seguimiento anterior no guardaba el ID de TMDB. La clave local solo dura esta sesión.
+            media_id = -1 - int.from_bytes(sha256(identity.encode()).digest()[:7], "big")
+            item = {
+                "id": media_id, "media_type": kind,
+                "title" if kind == "movie" else "name": saved["title"],
+                "release_date" if kind == "movie" else "first_air_date": saved["year"],
+            }
+            with closing(self.connect()) as connection, connection:
+                connection.execute(
+                    """INSERT OR IGNORE INTO requests
+                       (server, kind, tmdb_id, scope, season, episode, item, state, hash)
+                       VALUES (?, ?, ?, 'item', ?, ?, ?, 'queued', ?)""",
+                    (server, kind, media_id, season, episode, json.dumps(item, ensure_ascii=False), digest),
+                )
+
+    def needs_alternative(self, server, file_hash, transfer):
+        key = server, file_hash
+        stalled = self.stalled_without_progress(key, transfer)
+        if transfer.get("low_id_blocked"):
+            return True
+        sources = transfer.get("sources") or {}
+        if (transfer.get("status") in {"waiting", "downloading"}
+                and sources.get("total") == 0 and not transfer.get("speed_bytes_per_second")):
+            now = time.monotonic()
+            return now - self.without_sources_since.setdefault(key, now) >= 60
+        self.without_sources_since.pop(key, None)
+        return stalled
+
+    def stalled_without_progress(self, key, transfer):
+        sources = transfer.get("sources") or {}
+        progress = (transfer.get("progress") or {}).get("percent")
+        if (transfer.get("status") in {"waiting", "downloading"}
+                and (sources.get("total") or 0) > 0
+                and not sources.get("transferring")
+                and transfer.get("completed_bytes", progress) == 0
+                and transfer.get("transferred_bytes", progress) == 0
+                and not transfer.get("speed_bytes_per_second")):
+            now = time.monotonic()
+            return now - self.without_progress_since.setdefault(key, now) >= 300
+        self.without_progress_since.pop(key, None)
+        return False
+
+    def replace_one(self, preferences, inventory, mule, job, transfers, now, candidate):
+        old_hash = job["hash"]
+        removed = bool(job["removed"])
+        if candidate and (candidate in transfers or self.organizer.accepted(mule.base, candidate)):
+            self.finish_replacement(mule, job, candidate, transfers.get(old_hash, {}))
+            return
+        if not removed and not self.needs_alternative(job["server"], old_hash, transfers.get(old_hash, {})):
+            self.update(job, "queued", "La descarga anterior ya no está bloqueada.")
+            return
+        with closing(self.connect()) as connection, connection:
+            connection.execute(
+                """INSERT INTO replacements (request_id, blocked_hash, checked_at) VALUES (?, ?, ?)
+                   ON CONFLICT(request_id, blocked_hash) DO UPDATE SET checked_at=excluded.checked_at, candidate=''""",
+                (job["id"], old_hash, now),
+            )
+            excluded = {row[0] for row in connection.execute(
+                "SELECT blocked_hash FROM replacements WHERE request_id=?", (job["id"],),
+            )}
+            connection.execute("UPDATE requests SET state='replacing', note='' WHERE id=?", (job["id"],))
+        item = json.loads(job["item"])
+        if item["id"] < 0 and preferences.catalog_token:
+            try:
+                match = Catalog(preferences.catalog_token, self.closed).find_exact(item["media_type"], title(item), year(item))
+                if match:
+                    item = match
+            except ServiceError as error:
+                record_error("Datos de la descarga recuperada", error)
+        episode = (job["season"], job["episode"]) if job["episode"] >= 0 else None
+        if any(episode is None or (entry.season, entry.episode) == episode for entry in inventory.matching(item)):
+            self.update(job, "local", "Ya está en la biblioteca.")
+            return
+        if not removed and (
+            (transfers[old_hash].get("sources") or {}).get("total") == 0
+            or self.stalled_without_progress((job["server"], old_hash), transfers[old_hash])
+        ):
+            removed = self.remove_empty_download(mule, job)
+        language = preferences.language or "español"
+        rows = mule.find_media(
+            item, episode, preferences.network, language, preferences.resolution,
+            exclude=excluded, require_language=True,
+        )
+        if not rows:
+            if removed:
+                self.update(job, "missing", f"Descarga sin progreso retirada. No se encontró una alternativa en {language}.")
+            else:
+                self.update(job, "queued", "Sin alternativa compatible. Se conserva la descarga anterior.")
+            return
+        current = {row["hash"].lower(): row for row in mule.downloads_with_connectivity()}
+        original = current.get(old_hash, {})
+        if not removed and not self.needs_alternative(job["server"], old_hash, original):
+            self.update(job, "queued", "La descarga anterior ya no está bloqueada.")
+            return
+        best = rows[0]
+        candidate = best["hash"].lower()
+        with closing(self.connect()) as connection, connection:
+            connection.execute(
+                "UPDATE replacements SET candidate=? WHERE request_id=? AND blocked_hash=?",
+                (candidate, job["id"], old_hash),
+            )
+        if candidate not in current and not self.organizer.accepted(mule.base, candidate):
+            if self.closed.is_set():
+                return
+            self.organizer.enqueue(mule, best, item, episode)
+        self.finish_replacement(mule, job, candidate, original)
+
+    def remove_empty_download(self, mule, job):
+        digest = job["hash"]
+        try:
+            detail = mule.call(f"downloads/{digest}")
+            if (detail.get("status") not in {"waiting", "downloading"}
+                    or (
+                        (detail.get("sources") or {}).get("total") != 0
+                        and not self.stalled_without_progress((job["server"], digest), detail)
+                    )
+                    or detail.get("completed_bytes") != 0
+                    or detail.get("transferred_bytes") != 0
+                    or detail.get("speed_bytes_per_second")):
+                return False
+            if self.closed.is_set():
+                return False
+            mule.cancel_download(digest)
+        except OperationCancelled:
+            return False
+        except ServiceError as error:
+            if error.status != 404:
+                raise
+        with closing(self.connect()) as connection, connection:
+            connection.execute(
+                "UPDATE replacements SET removed=1 WHERE request_id=? AND blocked_hash=?",
+                (job["id"], digest),
+            )
+        return True
+
+    def finish_replacement(self, mule, job, candidate, previous):
+        if self.needs_alternative(job["server"], job["hash"], previous):
+            try:
+                if self.stalled_without_progress((job["server"], job["hash"]), previous):
+                    self.remove_empty_download(mule, job)
+                else:
+                    mule.cancel_download(job["hash"])
+            except ServiceError as error:
+                if error.status not in (404, 409):
+                    record_error("Retirada de descarga sustituida", error)
+                    self.update(job, "replacing", "Alternativa en aMule. Pendiente de retirar la descarga anterior.")
+                    return
+        self.without_sources_since.pop((job["server"], job["hash"]), None)
+        self.without_progress_since.pop((job["server"], job["hash"]), None)
+        with closing(self.connect()) as connection, connection:
+            connection.execute(
+                "UPDATE requests SET hash=?, state='queued', note=? WHERE id=?",
+                (candidate, "Archivo alternativo añadido a aMule.", job["id"]),
+            )
 
     def process(self, preferences, inventory):
         server = preferences.mule_url.rstrip("/")
@@ -82,52 +373,95 @@ class AutomaticRequests:
         try:
             item = json.loads(job["item"])
             if job["scope"] != "item":
-                self.expand(preferences, job, item)
+                self.expand(preferences, inventory, job, item)
             else:
                 state, note = self.search(preferences, inventory, job, item)
-                self.update(job, state, note)
+                if state == "finished":
+                    with closing(self.connect()) as connection, connection:
+                        self.remove(connection, job["id"])
+                else:
+                    self.update(job, state, note)
+        except OperationCancelled:
+            return False
         except ServiceError as error:
             if error.status in (0, 429, 500, 502, 503, 504):
                 self.update(job, "pending", f"{error} Pendiente de reintento.")
                 return False
+            record_error("Solicitud automática", error)
             self.update(job, "error", str(error))
         except (OSError, sqlite3.Error, KeyError, TypeError, ValueError) as error:
             record_error("Solicitud automática", error)
+            if (getattr(error, "sqlite_errorname", "") or "").startswith(("SQLITE_BUSY", "SQLITE_LOCKED")):
+                self.update(job, "pending", "Base de seguimiento ocupada. Pendiente de reintento.")
+                return False
             self.update(job, "error", "No se pudo completar la solicitud. " + describe_error(error))
         return True
 
-    def expand(self, preferences, job, item):
-        catalog = Catalog(preferences.catalog_token)
+    def expand(self, preferences, inventory, job, item):
+        catalog = Catalog(preferences.catalog_token, self.closed)
         if job["scope"] == "season":
             episodes = published_season(catalog, item["id"], job["season"])
         else:
             episodes = published_episodes(catalog, item["id"])
+        local = {(entry.season, entry.episode) for entry in inventory.matching(item) if entry.path.is_file()}
+        mule = Mule(preferences.mule_url, preferences.mule_password, self.closed)
+        queued = set(self.queued_media(preferences.mule_url, item, mule.downloads()))
+        missing = episodes - local - queued
         with closing(self.connect()) as connection, connection:
             added = sum(
                 self.insert(connection, job["server"], item, "item", season, episode)
-                for season, episode in sorted(episodes)
+                for season, episode in sorted(missing)
             )
-            note = f"{added} episodios preparados · {len(episodes) - added} ya solicitados" if episodes else "TMDB no devuelve episodios emitidos."
-            connection.execute("UPDATE requests SET state='expanded', note=? WHERE id=?", (note, job["id"]))
+            self.remove(connection, job["id"])
+        scope = "Serie completa" if job["scope"] == "series" else f"Temporada {job['season']}"
+        if episodes:
+            summary = (
+                f"Para buscar: {added} · En biblioteca: {len(episodes & local)} · "
+                f"En aMule: {len((episodes - local) & queued)} · "
+                f"Ya solicitados en esta sesión: {len(missing) - added}"
+            )
+        else:
+            summary = "TMDB no devuelve episodios emitidos."
+        self.notices.put(f"{title(item)} · {scope}\n{summary}")
 
     def search(self, preferences, inventory, job, item):
         episode = (job["season"], job["episode"]) if job["episode"] >= 0 else None
+        name = f"{title(item)} · S{episode[0]:02}E{episode[1]:02}" if episode else title(item)
         matches = inventory.matching(item)
-        if any(episode is None or (entry.season, entry.episode) == episode for entry in matches):
-            return "local", "Ya está en la biblioteca."
-        mule = Mule(preferences.mule_url, preferences.mule_password)
-        queued = {row["hash"].lower() for row in mule.downloads()}
-        if job["hash"] in queued or (job["hash"] and self.organizer.accepted(mule.base, job["hash"])):
-            return "queued", "aMule ya había aceptado el archivo."
-        rows = mule.find_media(item, episode, preferences.network, preferences.language, preferences.resolution)
+        if any((episode is None or (entry.season, entry.episode) == episode) and entry.path.is_file()
+               for entry in matches):
+            self.notices.put(f"{name} ya está en la biblioteca.")
+            return "finished", ""
+        mule = Mule(preferences.mule_url, preferences.mule_password, self.closed)
+        transfers = mule.downloads_with_connectivity()
+        queued = {row["hash"].lower(): row for row in transfers if row.get("status") != "completed"}
+        match = self.queued_media(preferences.mule_url, item, transfers).get(episode) or queued.get(job["hash"])
+        if match:
+            self.notices.put(f"{name} ya está en la cola de aMule.")
+            if match["hash"].lower() == job["hash"]:
+                return "queued", ""
+            return "finished", ""
+        with closing(self.connect()) as connection:
+            excluded = {row[0] for row in connection.execute(
+                "SELECT blocked_hash FROM replacements WHERE request_id=? AND removed=1", (job["id"],),
+            )}
+        language = preferences.language or "español"
+        rows = mule.find_media(
+            item, episode, preferences.network, language, preferences.resolution,
+            exclude=excluded | queued.keys(), require_language=True, allow_redownload=True,
+        )
         if not rows:
-            return "missing", "No se encontraron archivos que coincidan."
+            return "missing", f"No se encontraron archivos compatibles con el idioma solicitado ({language})."
         best = rows[0]
         file_hash = best["hash"].lower()
+        if file_hash in queued:
+            self.notices.put(f"{name} ya está en aMule.")
+            return "finished", ""
+        if self.closed.is_set():
+            return "finished", ""
         with closing(self.connect()) as connection, connection:
             connection.execute("UPDATE requests SET hash=? WHERE id=?", (file_hash, job["id"]))
-        if file_hash not in queued and not self.organizer.accepted(mule.base, file_hash):
-            self.organizer.enqueue(mule, best, item, episode)
+        self.organizer.enqueue(mule, best, item, episode)
         return "queued", "Archivo añadido a aMule."
 
     def update(self, job, state, note):

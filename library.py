@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
-from services import EPISODE_MARKER, RESOLUTION_MARKER, VIDEO_EXTENSIONS, ServiceError, normalize, titles, video_resolution, year
+from services import EPISODE_MARKER, RESOLUTION_MARKER, VIDEO_EXTENSIONS, OperationCancelled, ServiceError, check_cancelled, normalize, titles, video_resolution, year
 
 
 MOVIE_FOLDERS = {"cine", "movie", "movies", "pelicula", "peliculas", "films", "film"}
@@ -170,7 +170,8 @@ def identify(path, folders, root_name="", kind=""):
     return LibraryEntry("movie", title, path, year, resolution=resolution)
 
 
-def scan_library(directory, kind=""):
+def scan_library(directory, kind="", stop_event=None):
+    check_cancelled(stop_event)
     try:
         root = Path(directory).expanduser().resolve(strict=True)
         if not root.is_dir():
@@ -181,6 +182,7 @@ def scan_library(directory, kind=""):
     entries = []
     errors = []
     for folder, subfolders, filenames in os.walk(root, onerror=errors.append):
+        check_cancelled(stop_event)
         current = Path(folder)
         for name in subfolders[:]:
             if normalize(name) in IGNORED_FOLDERS:
@@ -195,6 +197,7 @@ def scan_library(directory, kind=""):
                 subfolders.remove(name)
         folders = current.relative_to(root).parts
         for filename in filenames:
+            check_cancelled(stop_event)
             path = current / filename
             if path.suffix.casefold() not in VIDEO_EXTENSIONS:
                 continue
@@ -215,12 +218,14 @@ def scan_library(directory, kind=""):
     return LibraryScan(entries, len(errors))
 
 
-def scan_libraries(locations):
+def scan_libraries(locations, stop_event=None):
     entries = {}
     errors = 0
     for path, kind in locations:
         try:
-            result = scan_library(path, kind)
+            result = scan_library(path, kind, stop_event)
+        except OperationCancelled:
+            raise
         except ServiceError:
             errors += 1
             continue

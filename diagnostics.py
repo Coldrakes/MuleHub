@@ -42,7 +42,8 @@ def describe_error(error):
 def record_error(operation, error):
     # Se registran códigos técnicos, sin credenciales, URLs ni nombres de archivos.
     logger.warning(
-        "%s: %s sqlite=%s winerror=%s errno=%s",
+        "%s: %s sqlite=%s winerror=%s errno=%s http=%s motivo=%s",
         operation, type(error).__name__, getattr(error, "sqlite_errorname", None),
         getattr(error, "winerror", None), getattr(error, "errno", None),
+        getattr(error, "status", None), getattr(error, "reason", "") or None,
     )
