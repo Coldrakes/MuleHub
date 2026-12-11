@@ -4,6 +4,8 @@ Aplicación de escritorio para Windows que consulta películas y series en TMDB 
 
 ## Puesta en marcha
 
+En Windows x64, abre el instalador de MuleHub publicado en [GitHub Releases](https://github.com/Coldrakes/MuleHub/releases). Si no detecta una instalación de aMule, ofrece instalar la versión oficial que incluye la API y la interfaz web. En una instalación nueva, abre **Preferencias → Controles remotos** de aMule, activa las conexiones externas y el inicio de **amuleapi**, configura las contraseñas de conexión externa y de administrador de la API, conserva la dirección `127.0.0.1` y reinicia aMule. Luego guarda la contraseña de administrador en MuleHub. Desde **Ajustes → General → Abrir interfaz web de aMule** puedes acceder al navegador.
+
 En PowerShell, desde la raíz del proyecto y con Python 3.10 o posterior:
 
 ```powershell
@@ -21,6 +23,22 @@ python -m venv .venv
 En **Ajustes** puedes guardar la URL, la red de aMule, el idioma y la resolución preferidos y el modo de descarga. Windows conserva los ajustes por usuario y el Administrador de credenciales guarda el token de TMDB y la contraseña de amuleapi. Para quitar una credencial guardada, borra su campo y pulsa **Guardar**.
 
 Cuando un campo está vacío, MuleHub usa `TMDB_READ_TOKEN`, `AMULE_PASSWORD` o `AMULE_URL` del entorno, si están definidas. Los valores del entorno se usan durante la sesión.
+
+## Actualizaciones
+
+En **Ajustes → Actualizaciones**, selecciona **Alpha** para recibir versiones de prueba y estables, o **Estable** para ver solo las estables. MuleHub también comprueba en segundo plano al abrirse y muestra un aviso cuando encuentra un instalador más reciente. Puedes leer las novedades y abrir la descarga oficial en tu navegador. Ejecuta el instalador para actualizar MuleHub. Los datos de usuario y las credenciales se guardan fuera del directorio del programa. La instalación de aMule existente se gestiona por separado.
+
+### Generar un instalador de Windows
+
+Con Python x64 e Inno Setup 6.3 o posterior, ejecuta desde la raíz:
+
+```powershell
+python -m venv .build-venv
+.\.build-venv\Scripts\python.exe -m pip install -r requirements.txt "PyInstaller>=6.16,<7"
+.\packaging\build-windows.ps1 -Python .\.build-venv\Scripts\python.exe -InnoSetup "C:\ruta\a\ISCC.exe"
+```
+
+El instalador se genera en `dist`. Para que aparezca en el comprobador de actualizaciones, publica en GitHub una versión con una etiqueta igual a la versión de `version.py` (con prefijo `v` opcional) y adjunta el archivo `MuleHub-<versión>-Windows-x64-Setup.exe`. El instalador descarga aMule desde su publicación oficial y comprueba su SHA-256 cuando se elige ese componente.
 
 ## Buscar y descargar
 
@@ -67,7 +85,7 @@ La ficha de serie muestra la panorámica, el póster y el resumen. Abre una temp
 
 El modo `global` usa eD2k y `kad` usa Kad. El modo `all` requiere que el núcleo admita la búsqueda combinada.
 
-MuleHub busca usando los títulos traducido y original cuando se distinguen. Para una película con año conocido, exige el título seguido del año en el nombre del archivo. Para una serie, busca primero por título y episodio. Si esa consulta no encuentra candidatos con fuentes completas, amplía la búsqueda al título y comprueba el episodio en los nombres recibidos. Reconoce formatos como `S01E02`, `1x02`, `T01C02` y `Temporada 1 Episodio 2`, incluso si hay un año o una etiqueta de idioma entre el título y el episodio. También comprueba los nombres alternativos agrupados por aMule.
+MuleHub busca usando los títulos traducido y original cuando se distinguen. Para una película con año conocido, comprueba el año en los nombres de archivo aunque amplíe la consulta al título. Para una serie, busca primero por título y episodio. Si hace falta, prueba la grafía `1x02` por separado y después amplía la consulta al título. Reconoce formatos como `T01C02` y `Temporada 1 Episodio 2`, incluso si hay un año o una etiqueta de idioma entre el título y el episodio. También comprueba los nombres alternativos agrupados por aMule.
 
 Prioriza el idioma preferido, la presencia de fuentes completas y la resolución. En descargas automáticas y reemplazos exige una etiqueta del idioma elegido y usa español si el ajuste está vacío. El idioma y la resolución se estiman a partir del nombre.
 

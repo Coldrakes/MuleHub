@@ -8,11 +8,11 @@ from html import escape
 from pathlib import Path
 from threading import Event, Thread
 
-from PySide6.QtCore import QRectF, QSize, QStandardPaths, QTimer, Qt
-from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtCore import QRectF, QSize, QStandardPaths, QTimer, Qt, QUrl
+from PySide6.QtGui import QColor, QDesktopServices, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QComboBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
-    QListView, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QScrollArea,
+    QListView, QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea,
     QSizePolicy, QStackedWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -24,9 +24,10 @@ from organizer import Organizer
 from preferences import OptionsPage, PreferenceStore
 from requests_view import TransferTable, compact_table, table_item
 from services import Catalog, Mule, ServiceError, normalize, request, title, titles, year
+from updates import check_for_update
+from version import VERSION
 
 
-VERSION = "0.0.6-alpha"
 ART_SIZE = QSize(200, 300)
 AVAILABILITY_ROLE = Qt.ItemDataRole.UserRole + 1
 
@@ -141,8 +142,8 @@ class Window(QWidget):
         self.artwork_executor = ThreadPoolExecutor(max_workers=4)
         self.library_executor = ThreadPoolExecutor(max_workers=2)
         self.metadata_executor = ThreadPoolExecutor(max_workers=2)
-        self.movie_metadata = {}
-        self.movie_metadata_jobs = {}
+        self.local_metadata = {}
+        self.local_metadata_jobs = {}
         self.library_scan_executor = ThreadPoolExecutor(max_workers=1)
         self.organizer_executor = ThreadPoolExecutor(max_workers=1)
         data = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.GenericDataLocation)
@@ -400,6 +401,7 @@ class Window(QWidget):
         library_layout.addWidget(self.library_tree, 1)
         self.settings_page = OptionsPage(self, self.preferences, self.store, self.scan_panel)
         self.settings_page.saved.connect(self.apply_preferences)
+        self.add_update_settings()
         self.pages.addWidget(self.settings_page)
 
         self.cast_view = self.make_card_view("Reparto", horizontal=True, interactive=False)
@@ -433,6 +435,10 @@ class Window(QWidget):
         attribution.setObjectName("attribution")
         attribution.setWordWrap(True)
         footer.addWidget(attribution, 1)
+        self.update_notice = QPushButton("Actualización disponible")
+        self.update_notice.hide()
+        self.update_notice.clicked.connect(self.show_update_settings)
+        footer.addWidget(self.update_notice)
         footer.addWidget(credits)
         self.controls = QWidget()
         controls_layout = QHBoxLayout(self.controls)
@@ -457,6 +463,7 @@ class Window(QWidget):
         if self.preferences.library_locations:
             self.scan_local_library()
         self.automatic_timer.start()
+        QTimer.singleShot(3000, self.start_update_check)
         if self.preferences.catalog_token:
             QTimer.singleShot(0, lambda: self.load_catalog(""))
 
@@ -514,10 +521,10 @@ class Window(QWidget):
         self.next_organization = 0
         if token_changed:
             self.catalog_pages.clear()
-            for job in self.movie_metadata_jobs.values():
+            for job in self.local_metadata_jobs.values():
                 job.cancel()
-            self.movie_metadata_jobs.clear()
-            self.movie_metadata.clear()
+            self.local_metadata_jobs.clear()
+            self.local_metadata.clear()
             self.coverage = {key: value for key, value in self.coverage.items() if value is not None}
             self.refresh_availability()
         if library_changed:
@@ -591,8 +598,8 @@ class Window(QWidget):
                 changed = True
         if changed:
             self.refresh_availability()
-        self.update_available_movie_metadata()
-        if not (self.library_job or self.coverage_jobs or self.movie_metadata_jobs):
+        self.update_available_metadata()
+        if not (self.library_job or self.coverage_jobs or self.local_metadata_jobs):
             self.library_timer.stop()
 
     def render_library(self):
@@ -1044,6 +1051,95 @@ class Window(QWidget):
                 self.automatic.next_job, preferences, self.inventory, check_blocked,
             )
 
+    def add_update_settings(self):
+        self.update_job = None
+        self.available_update = None
+        self.update_timer = QTimer(self)
+        self.update_timer.setInterval(200)
+        self.update_timer.timeout.connect(self.finish_update_check)
+        self.update_panel = QWidget()
+        layout = QVBoxLayout(self.update_panel)
+        layout.addWidget(QLabel(f"Versión instalada · {VERSION}"))
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Canal"))
+        self.update_channel = QComboBox()
+        self.update_channel.addItem("Alpha", "alpha")
+        self.update_channel.addItem("Estable", "stable")
+        default = "alpha" if "-" in VERSION else "stable"
+        channel = self.store.settings.value("update_channel", default, type=str)
+        self.update_channel.setCurrentIndex(max(0, self.update_channel.findData(channel)))
+        self.update_channel.currentIndexChanged.connect(self.change_update_channel)
+        row.addWidget(self.update_channel)
+        self.check_updates_button = QPushButton("Buscar actualizaciones")
+        self.check_updates_button.clicked.connect(self.start_update_check)
+        row.addWidget(self.check_updates_button)
+        row.addStretch()
+        layout.addLayout(row)
+        self.update_status = QLabel()
+        self.update_status.setWordWrap(True)
+        self.update_status.setTextFormat(Qt.TextFormat.PlainText)
+        layout.addWidget(self.update_status)
+        self.update_notes = QPlainTextEdit()
+        self.update_notes.setReadOnly(True)
+        self.update_notes.hide()
+        layout.addWidget(self.update_notes)
+        actions = QHBoxLayout()
+        self.update_release_button = QPushButton("Ver versión en GitHub")
+        self.update_release_button.clicked.connect(lambda: self.open_update_link("release_url"))
+        self.update_installer_button = QPushButton("Descargar instalador")
+        self.update_installer_button.clicked.connect(lambda: self.open_update_link("installer_url"))
+        for button in (self.update_release_button, self.update_installer_button):
+            button.hide()
+            actions.addWidget(button)
+        actions.addStretch()
+        layout.addLayout(actions)
+        layout.addStretch()
+        self.settings_page.tabs.addTab(self.update_panel, "Actualizaciones")
+
+    def show_update_settings(self):
+        self.show_options()
+        self.settings_page.tabs.setCurrentWidget(self.update_panel)
+
+    def change_update_channel(self):
+        self.store.settings.setValue("update_channel", self.update_channel.currentData())
+        self.start_update_check()
+
+    def start_update_check(self):
+        if self.stop_event.is_set() or self.update_job is not None:
+            return
+        self.show_update_result(None, "Consultando GitHub…")
+        self.update_channel.setEnabled(False)
+        self.check_updates_button.setEnabled(False)
+        self.update_job = self.metadata_executor.submit(check_for_update, VERSION, self.update_channel.currentData())
+        self.update_timer.start()
+
+    def finish_update_check(self):
+        if not self.update_job.done():
+            return
+        job, self.update_job = self.update_job, None
+        self.update_timer.stop()
+        self.check_updates_button.setEnabled(True)
+        self.update_channel.setEnabled(True)
+        try:
+            update = job.result()
+        except ServiceError as error:
+            self.show_update_result(None, str(error))
+            return
+        self.show_update_result(update, f"MuleHub {update.version} disponible." if update
+                                else "No hay instaladores más recientes en este canal.")
+
+    def show_update_result(self, update, message):
+        self.available_update = update
+        self.update_status.setText(message)
+        self.update_notes.setPlainText(update.notes if update else "")
+        self.update_notes.setVisible(bool(update and update.notes))
+        for button in (self.update_notice, self.update_release_button, self.update_installer_button):
+            button.setVisible(update is not None)
+
+    def open_update_link(self, field):
+        if self.available_update:
+            QDesktopServices.openUrl(QUrl(getattr(self.available_update, field)))
+
     def show_credits(self):
         dialog = QMessageBox(self)
         dialog.setWindowTitle(f"Créditos de MuleHub {VERSION}")
@@ -1148,10 +1244,9 @@ class Window(QWidget):
                         "release_date" if kind == "movie" else "first_air_date": entry.year,
                     }
                     key = (name, entry.year)
-                    if kind == "movie":
-                        item = self.movie_metadata.get(key) or item
-                        if item.get("id"):
-                            key = ("tmdb", item["id"])
+                    item = self.local_metadata.get((kind, *key)) or item
+                    if item.get("id"):
+                        key = ("tmdb", item["id"])
                 found[key] = item
             return sorted(found.values(), key=lambda item: normalize(title(item)))
         return []
@@ -1166,17 +1261,16 @@ class Window(QWidget):
                  if not query or any(query in variant for variant in titles(item))]
         self.available_results.clear()
         self.fill_cards(self.available_results, items)
-        if kind == "movie":
-            token = self.preferences.catalog_token
-            for item in items:
-                if token and not item.get("id"):
-                    key = normalize(title(item)), year(item)
-                    if key not in self.movie_metadata and key not in self.movie_metadata_jobs:
-                        self.movie_metadata_jobs[key] = self.metadata_executor.submit(
-                            Catalog(token, self.stop_event).find_exact, "movie", title(item), year(item),
-                        )
-            if self.movie_metadata_jobs:
-                self.library_timer.start()
+        token = self.preferences.catalog_token
+        for item in items:
+            if token and not item.get("id"):
+                key = kind, normalize(title(item)), year(item)
+                if key not in self.local_metadata and key not in self.local_metadata_jobs:
+                    self.local_metadata_jobs[key] = self.metadata_executor.submit(
+                        Catalog(token, self.stop_event).find_exact, kind, title(item), year(item),
+                    )
+        if self.local_metadata_jobs:
+            self.library_timer.start()
         self.pages.setCurrentWidget(self.available_page)
         if self.library_job is not None:
             self.status.setText("Escaneando la biblioteca local…")
@@ -1189,18 +1283,18 @@ class Window(QWidget):
         else:
             self.status.setText(f"Títulos disponibles: {len(items)}." if items else "No hay títulos disponibles que coincidan.")
 
-    def update_available_movie_metadata(self):
+    def update_available_metadata(self):
         completed = {}
-        for key, job in list(self.movie_metadata_jobs.items()):
+        for key, job in list(self.local_metadata_jobs.items()):
             if not job.done():
                 continue
-            del self.movie_metadata_jobs[key]
+            del self.local_metadata_jobs[key]
             try:
                 item = job.result()
             except (ServiceError, OSError, KeyError, TypeError, ValueError) as error:
-                record_error("Datos de películas disponibles", error)
+                record_error("Datos de títulos de la biblioteca", error)
                 item = None
-            self.movie_metadata[key] = item
+            self.local_metadata[key] = item
             if item:
                 completed[key] = item
         if not completed:
@@ -1208,16 +1302,17 @@ class Window(QWidget):
         for index in range(self.available_results.count()):
             card = self.available_results.item(index)
             local = card.data(Qt.ItemDataRole.UserRole)
-            if local["media_type"] != "movie" or local.get("id"):
+            if local.get("id"):
                 continue
-            item = completed.get((normalize(title(local)), year(local)))
+            kind = local["media_type"]
+            item = completed.get((kind, normalize(title(local)), year(local)))
             if item:
                 state = self.availability_for(item)
                 card.setText(f"{title(item)}\n{year(item) or 'Sin año'}")
                 card.setData(Qt.ItemDataRole.UserRole, item)
                 card.setData(AVAILABILITY_ROLE, state)
                 path = poster_path(item)
-                card.setIcon(poster_icon(self.artwork.get(path), "movie", state))
+                card.setIcon(poster_icon(self.artwork.get(path), kind, state))
                 self.set_card_accessibility(card, item, state)
                 self.queue_artwork(path)
 
@@ -1416,8 +1511,8 @@ class Window(QWidget):
             self.open_detail(self.detail_item, page)
 
         if token:
-            key = normalize(title(item)), year(item)
-            job = self.movie_metadata_jobs.get(key) if kind == "movie" else None
+            key = kind, normalize(title(item)), year(item)
+            job = self.local_metadata_jobs.get(key)
 
             def lookup():
                 return job.result() if job else Catalog(token, self.stop_event).find_exact(kind, title(item), year(item))
@@ -1653,7 +1748,8 @@ class Window(QWidget):
         self.stop_event.set()
         self.controls.setEnabled(False)
         self.status.setText("Cerrando MuleHub. Cancelando operaciones en segundo plano…")
-        for timer in (self.timer, self.artwork_timer, self.library_timer, self.organizer_timer, self.automatic_timer):
+        for timer in (self.timer, self.artwork_timer, self.library_timer, self.organizer_timer,
+                      self.automatic_timer, self.update_timer):
             timer.stop()
         executors = (
             self.executor, self.artwork_executor, self.library_executor, self.metadata_executor,

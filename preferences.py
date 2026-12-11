@@ -5,7 +5,8 @@ from pathlib import Path
 
 from keyring.backends.Windows import WinVaultKeyring, pywintypes
 from keyring.errors import KeyringError
-from PySide6.QtCore import QDir, QSettings, Signal
+from PySide6.QtCore import QDir, QSettings, QUrl, Signal
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout,
     QLabel, QLineEdit, QPushButton, QTabWidget, QVBoxLayout, QWidget,
@@ -142,6 +143,10 @@ class OptionsPage(QWidget):
             ("Descarga", self.auto_download),
         ):
             layout.addRow(label, field)
+        open_web = QPushButton("Abrir interfaz web de aMule")
+        open_web.setToolTip("Activa amuleapi y configura su contraseña Admin en los controles remotos de aMule.")
+        open_web.clicked.connect(self.open_mule_web)
+        layout.addRow("", open_web)
         for name, field in (("Carpeta de películas", self.movies_directory), ("Carpeta de series", self.series_directory)):
             field.setPlaceholderText(preferences.library_directory or name)
             row = QHBoxLayout()
@@ -165,6 +170,16 @@ class OptionsPage(QWidget):
         self.message.setWordWrap(True)
         outer.addWidget(self.message)
         outer.addWidget(buttons)
+
+    def open_mule_web(self):
+        url = self.url.text().strip() or self.preferences.mule_url
+        try:
+            validate_mule_url(url)
+        except ServiceError as error:
+            self.message.setText(str(error))
+            return
+        if not QDesktopServices.openUrl(QUrl(url)):
+            self.message.setText("Windows no pudo abrir el navegador.")
 
     def reset_fields(self):
         preferences = self.preferences

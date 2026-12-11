@@ -157,13 +157,13 @@ def episode_queries(variant, episode):
     canonical = f"s{season:02}e{number:02}"
     if len(variant.split()) > 4:
         # Con títulos largos, la expansión de alias del episodio agota el límite de aMule.
-        return f"{variant} {canonical}", variant
+        return f"{variant} {canonical}", f"{variant} {season}x{number:02}", variant
     markers = dict.fromkeys((
         canonical, f"s{season}e{number}",
         f"{season}x{number:02}", f"{season}x{number}",
         f"t{season:02}e{number:02}", f"t{season:02}c{number:02}",
     ))
-    return f"{variant} AND ({' OR '.join(markers)})", variant
+    return f"{variant} AND ({' OR '.join(markers)})", f"{variant} {season}x{number:02}", variant
 
 
 def matches_episode(suffix, episode):
@@ -185,19 +185,38 @@ def advertised_names(rows):
 
 SPANISH_TAGS = {"castellano", "espanol", "spanish", "spa", "esp", "cast", "latino", "latam"}
 SUBTITLE_TAGS = {"sub", "subs", "subtitulos", "subtitles", "subtitulado", "subbed"}
+SPANISH_AUDIO_CODEC = re.compile(r"\b(?:es (?:dts|e?ac ?3|aac)|(?:dts|e?ac ?3|aac) es)\b")
+RELEASE_YEAR = re.compile(r"\b(?:19|20)\d{2}\b")
+RELEASE_PREFIX = re.compile(r"^(?:web ?(?:dl|rip)|blu ?ray|b[dr]rip|hdtv|remux|m?(?:720|1080|2160)p)\b")
 
 
 def matches_language(suffix, language):
     preferred = normalize(language)
     if preferred in SPANISH_TAGS | {"es"}:
         words = suffix.split()
-        return any(
+        return bool(SPANISH_AUDIO_CODEC.search(suffix)) or any(
             word in SPANISH_TAGS
             and (index == 0 or words[index - 1] not in SUBTITLE_TAGS)
             and (index + 1 == len(words) or words[index + 1] not in SUBTITLE_TAGS)
             for index, word in enumerate(words)
         )
     return bool(preferred and f" {preferred} " in f" {suffix} ")
+
+
+def release_suffix(name, variants, release_year):
+    raw = PurePath(name).stem
+    cleaned = re.sub(r"^(?:\[[^\]]+\]\s*)+", "", raw)
+    cleaned = re.sub(r"^\d{1,3}\s*[-_.]\s*", "", cleaned)
+    for stem in dict.fromkeys((normalize(raw), normalize(cleaned))):
+        prefix = release_year + " "
+        leading_year = bool(release_year and stem.startswith(prefix))
+        stems = (stem, stem[len(prefix):]) if leading_year else (stem,)
+        for candidate in stems:
+            matches = [variant for variant in variants if candidate.startswith(variant + " ")]
+            if matches:
+                suffix = candidate[len(max(matches, key=len)):].strip()
+                return candidate, suffix, candidate != stem
+    return "", "", False
 
 
 def ranked_results(rows, item, episode=None, language="", resolution="1080p", *,
@@ -215,18 +234,20 @@ def ranked_results(rows, item, episode=None, language="", resolution="1080p", *,
             or {"sample", "trailer", "teaser"} & set(stem.split())
         ):
             continue
-        matches = [variant for variant in title_variants if stem == variant or stem.startswith(variant + " ")]
-        if not matches and episode is not None:
-            stem = normalize(re.sub(r"^(?:\[[^\]]+\]\s*)+", "", PurePath(name).stem))
-            matches = [variant for variant in title_variants if stem.startswith(variant + " ")]
-        if not matches:
+        release_year = year(item) if episode is None else ""
+        stem, suffix, leading_year = release_suffix(name, title_variants, release_year)
+        if not stem or {"camrip", "telesync", "hdcam"} & set(suffix.split()):
             continue
-        suffix = stem[len(max(matches, key=len)):].strip()
         if episode is not None:
             if not matches_episode(suffix, episode):
                 continue
-        elif year(item) and suffix.split()[:1] != [year(item)]:
-            continue
+        elif release_year:
+            years = RELEASE_YEAR.search(suffix)
+            if leading_year:
+                if years and years.start() == 0 and years[0] != release_year:
+                    continue
+            elif not years or years[0] != release_year or (years.start() and not RELEASE_PREFIX.match(suffix)):
+                continue
         sources = row["sources"]
         if sources["total"] < 1:
             continue
@@ -236,7 +257,7 @@ def ranked_results(rows, item, episode=None, language="", resolution="1080p", *,
         score = (
             language_match,
             sources["complete"] > 0,
-            resolution in stem.split(),
+            bool({resolution, f"m{resolution}"} & set(stem.split())),
             sources["complete"],
             sources["total"],
         )
@@ -387,13 +408,17 @@ class Mule:
                    exclude=(), require_language=False, allow_redownload=False):
         variants = titles(item)
         if episode is None:
-            queries = [(f"{variant} {year(item)}".strip(),) for variant in variants]
+            queries = [(f"{variant} {year(item)}".strip(), variant) for variant in variants]
         else:
             queries = [episode_queries(variant, episode) for variant in variants]
         rows = []
         ranked = []
+        searched = set()
         for batch_index, batch in enumerate(zip(*queries)):
             for variant, query in zip(variants, batch):
+                if query in searched:
+                    continue
+                searched.add(query)
                 try:
                     rows.extend(self.search(query, network))
                 except ServiceError as error:
@@ -404,8 +429,13 @@ class Mule:
                     simpler = " ".join(words)
                     if episode is not None and batch_index == 0:
                         simpler += f" s{episode[0]:02}e{episode[1]:02}"
-                    elif episode is None and year(item):
+                    elif episode is not None and batch_index == 1:
+                        simpler += f" {episode[0]}x{episode[1]:02}"
+                    elif episode is None and batch_index == 0 and year(item):
                         simpler += f" {year(item)}"
+                    if simpler != query and simpler in searched:
+                        continue
+                    searched.add(simpler)
                     rows.extend(self.search(simpler, network))
             eligible = [row for row in rows if row["hash"].lower() not in exclude]
             ranked = ranked_results(

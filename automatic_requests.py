@@ -286,7 +286,7 @@ class AutomaticRequests:
         language = preferences.language or "español"
         rows = mule.find_media(
             item, episode, preferences.network, language, preferences.resolution,
-            exclude=excluded, require_language=True,
+            exclude=excluded, require_language=True, allow_redownload=True,
         )
         if not rows:
             if removed:
