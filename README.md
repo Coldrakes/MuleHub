@@ -18,6 +18,12 @@ python -m venv .venv
 2. Usa [aMule 3.1.0 o posterior con amuleapi](https://amule-org.github.io/docs/manual/interfaces/amuleapi). Activa las conexiones externas y configura el acceso del servicio al núcleo de aMule. Define una contraseña de administrador para el servicio web e inicia aMule y amuleapi. Conecta aMule a eD2k o Kad antes de buscar.
 3. En MuleHub, abre **Ajustes**, introduce el token de lectura y la contraseña de administrador de **amuleapi**, y pulsa **Guardar**. La URL local predeterminada es `http://127.0.0.1:4713`. Para una instalación remota, indica la URL HTTPS del servicio.
 
+## Descubrir
+
+Usa el selector de películas y series para cambiar los carruseles. El botón **Filtros** abre un panel lateral con opciones de género, año, idioma, país, valoración y ordenación. Las búsquedas y filtros cargan suficientes resultados para llenar la cuadrícula cuando los hay y solicitan más al acercarte al final. Cuando hay texto de búsqueda, los filtros se aplican sobre las páginas devueltas por TMDB y la ordenación abarca los resultados ya cargados.
+
+En la ficha de una serie, **Saga** muestra el nombre de la colección cuando MuleHub identifica títulos vinculados. Las sagas verificadas, como Dexter, aparecen directamente. Para otras series se consultan en Wikidata los vínculos de pertenencia a una serie o franquicia, los spin-offs, las continuaciones y los vínculos narrativos etiquetados como precuela o secuela. Al pulsar el nombre se cargan las fichas de TMDB y se abre el listado dentro de MuleHub.
+
 ## Ajustes
 
 En **Ajustes** puedes guardar la URL, la red de aMule, el idioma y la resolución preferidos y el modo de descarga. Windows conserva los ajustes por usuario y el Administrador de credenciales guarda el token de TMDB y la contraseña de amuleapi. Para quitar una credencial guardada, borra su campo y pulsa **Guardar**.
@@ -26,7 +32,9 @@ Cuando un campo está vacío, MuleHub usa `TMDB_READ_TOKEN`, `AMULE_PASSWORD` o 
 
 ## Actualizaciones
 
-En **Ajustes → Actualizaciones**, selecciona **Alpha** para recibir versiones de prueba y estables, o **Estable** para ver solo las estables. MuleHub también comprueba en segundo plano al abrirse y muestra un aviso cuando encuentra un instalador más reciente. Puedes leer las novedades y abrir la descarga oficial en tu navegador. Ejecuta el instalador para actualizar MuleHub. Los datos de usuario y las credenciales se guardan fuera del directorio del programa. La instalación de aMule existente se gestiona por separado.
+Desde **Abrir versiones en GitHub** también puedes consultar las publicaciones en el navegador.
+
+En **Ajustes → Actualizaciones**, selecciona **Beta** para recibir betas, candidatas a versión estable y versiones estables, o **Estable** para ver solo las estables. MuleHub también comprueba en segundo plano al abrirse y muestra un aviso cuando encuentra un instalador más reciente. Puedes leer las novedades y abrir la descarga oficial en tu navegador. Ejecuta el instalador para actualizar MuleHub. Los datos de usuario y las credenciales se guardan fuera del directorio del programa. La instalación de aMule existente se gestiona por separado.
 
 ### Generar un instalador de Windows
 
@@ -58,9 +66,15 @@ En **Ajustes → General**, configura por separado **Carpeta de películas** y *
 
 MuleHub deduce títulos, años y episodios a partir de los nombres. Por ejemplo, reconoce `Películas/Alien (1979).mkv`, `Series/Friends/Friends.S01E02.mkv` y `Series/Friends/Temporada 1/02 - El del sonograma.mkv`. Los episodios se agrupan por serie y temporada. **Por revisar** reúne archivos de vídeo cuyo título o episodio no se ha podido deducir. La carpeta se guarda entre sesiones. El escaneo lee los nombres y los mantiene en el equipo, sin subir archivos a TMDB ni modificar la biblioteca.
 
-El catálogo y las fichas muestran **Descargada** si una película coincide con un archivo local por título y, cuando se conoce en ambos lados, por año. Una serie local figura como **Completa** si tienes todos sus episodios emitidos en temporadas regulares, o **Incompleta** si falta alguno. Los especiales, episodios futuros y episodios sin fecha de emisión quedan fuera del cálculo. Para una serie local que todavía aparece como **Sin comprobar**, selecciona su nombre en **Biblioteca** y pulsa **Comprobar serie** para consultar su título en TMDB.
+El catálogo muestra **Disponible** si una película coincide con un archivo local por título y, cuando se conoce en ambos lados, por año. Una serie local figura como **Completa** si tienes todos sus episodios emitidos en temporadas regulares, o **Incompleta** si falta alguno. Los especiales, episodios futuros y episodios sin fecha de emisión quedan fuera del cálculo. Para consultar en TMDB una serie local que todavía aparece como **Sin comprobar**, selecciona su nombre en **Ajustes → Escaneo de la biblioteca** y pulsa **Comprobar serie**.
 
-En **Biblioteca**, usa el selector **Películas / Series** para ver los títulos locales. Los totales de ambos tipos aparecen encima de los pósteres. En Series se incluyen tanto las completas como las que tienen algún episodio. El buscador filtra la selección actual.
+En el menú lateral, **Películas** y **Series** muestran los títulos disponibles en la biblioteca local, ordenados por título de forma predeterminada. El total de la sección activa aparece encima de los pósteres. En **Series** se incluyen las completas y las que tienen algún episodio. El buscador filtra los títulos locales de la sección activa. En **Descubrir** puedes explorar el catálogo de TMDB.
+
+El botón **Filtros** también está disponible en **Películas** y **Series**. Los filtros y la ordenación se aplican al catálogo local de cada sección y utilizan los metadatos de la biblioteca.
+
+MuleHub guarda el índice en `library-index.json` dentro de su carpeta de datos local. Al arrancar, reutiliza el índice si coincide con las carpetas configuradas y comprueba en segundo plano si hay cambios. El índice se actualiza al terminar el escaneo y al incorporar archivos.
+
+Para los títulos de la biblioteca que se identifican en TMDB, MuleHub guarda la ficha, los episodios disponibles en TMDB, la carátula y el fondo en una subcarpeta `.mulehub` junto a los archivos. Tras la primera consulta, esos datos se pueden leer sin conexión. Si la carpeta es de solo lectura, los metadatos obtenidos se pueden usar durante la sesión, pero no se pueden guardar allí.
 
 ## Organización para Plex
 

@@ -2,19 +2,19 @@ QWidget {
     background: #10141e;
     color: #eef2fb;
     font-family: "Segoe UI";
-    font-size: 13px;
+    font-size: 16px;
 }
 QWidget#sidebar { background: #192231; border-right: 1px solid #293749; }
 QLabel#brand { font-size: 25px; font-weight: 750; color: #8cf0cd; background: transparent; padding-left: 4px; }
 QLabel#avatar { background: #233242; border: 1px solid #3a5261; border-radius: 19px; }
-QLabel#sectionTitle { font-size: 22px; font-weight: 700; }
+QLabel#sectionTitle { font-size: 26px; font-weight: 700; }
 QLabel#muted { color: #a7b3c9; }
-QLabel#attribution { color: #a7b3c9; font-size: 11px; }
+QLabel#attribution { color: #a7b3c9; font-size: 12px; }
 QPushButton, QLineEdit, QComboBox {
     border: 1px solid #37445d;
     border-radius: 7px;
     background: #202a3c;
-    padding: 8px 12px;
+    padding: 11px 15px;
 }
 QPushButton:hover, QComboBox:hover { background: #2a3851; }
 QPushButton:focus, QLineEdit:focus, QComboBox:focus { border-color: #8cf0cd; }
@@ -27,21 +27,45 @@ QPushButton#primary {
 }
 QPushButton#primary:hover { background: #aff7df; }
 QPushButton#primary:disabled { color: #a7b3c9; background: #202a3c; border-color: #37445d; }
-QPushButton#nav { background: transparent; border-color: transparent; text-align: left; padding: 8px; }
+QPushButton#nav { background: transparent; border-color: transparent; text-align: left; padding: 8px; font-size: 13px; }
 QPushButton#nav[compact="true"] { text-align: center; padding: 6px 0; }
 QPushButton#nav:hover { background: #202a3c; }
 QPushButton#nav:checked { color: #a1f2d5; background: #19372f; border-color: #397261; }
 QPushButton#nav:focus { border-color: #8cf0cd; }
 QLineEdit#catalogQuery { border-radius: 17px; background: #141d2b; }
-QPushButton#searchButton { border-radius: 17px; padding: 7px 9px; }
-QPushButton#carouselArrow { padding: 1px 12px; font-size: 19px; }
+QPushButton#searchButton { border-radius: 17px; padding: 9px 12px; }
+QPushButton#carouselArrow { padding: 5px 13px; min-width: 22px; font-size: 23px; }
+QWidget#discoverCanvas, QScrollArea#catalogScroll, QListWidget#discoverCards {
+    background: #090c12;
+    color: #f8fafc;
+}
+QWidget#discoverCanvas QWidget { background-color: #090c12; }
+QWidget#discoverCanvas QLabel#sectionTitle { color: #f8fafc; font-size: 25px; }
+QWidget#discoverCanvas QPushButton#carouselArrow {
+    background: #191f2b;
+    color: #f8fafc;
+    border-color: #272e3b;
+}
+QListWidget#discoverCards::item, QListWidget#discoverCards::item:hover, QListWidget#discoverCards::item:selected,
+QListWidget#detailRelated::item, QListWidget#detailRelated::item:hover, QListWidget#detailRelated::item:selected,
+QListWidget#detailCast::item {
+    background: transparent;
+    border: 2px solid transparent;
+}
+QWidget#discoverSelector { background: #11151e; }
+QPushButton#discoverChoice { background: #191f2b; border-color: #272e3b; color: #f8fafc; }
+QPushButton#discoverChoice:checked, QPushButton#discoverAction {
+    background: #2563eb; border-color: #2563eb; color: #f8fafc;
+}
+QPushButton#discoverChoice:checked:hover, QPushButton#discoverAction:hover { background: #3b82f6; }
+QScrollArea#discoverFilters { background: #11151e; border: 1px solid #272e3b; border-radius: 8px; }
 QListWidget {
     background: #10141e;
     border: 0;
     outline: 0;
 }
 QTreeWidget { background: #141b29; border: 1px solid #293749; border-radius: 8px; }
-QTreeWidget::item { min-height: 28px; }
+QTreeWidget::item { min-height: 32px; }
 QTreeWidget::item:selected { background: #263a48; }
 QTableWidget#requestTable {
     background: #151d2b;
@@ -92,15 +116,62 @@ QListWidget::item:selected {
 }
 QScrollArea#catalogScroll { border: 0; }
 QScrollArea#mediaPage { border: 0; }
+QScrollArea#mediaSynopsis { border: 0; background: transparent; }
+QWidget#mediaSynopsisViewport { background: transparent; }
+QScrollArea#mediaSynopsis QScrollBar:vertical { width: 8px; }
+QWidget#cinemaDetail, QWidget#cinemaInformation, QWidget#cinemaInformation QLabel,
+QWidget#cinemaDetail QListWidget { background: #090c12; }
+QWidget#cinemaHero QLabel { background: transparent; }
+QWidget#cinemaHero QWidget#cinemaChips { background: transparent; }
+QWidget#cinemaHero QPushButton#cinemaChip {
+    background: #19212c;
+    color: #f8fafc;
+    border: 1px solid #37414c;
+    border-radius: 12px;
+    padding: 3px 9px;
+    font-weight: 600;
+}
+QWidget#cinemaHero QPushButton#cinemaChip:hover, QWidget#cinemaHero QPushButton#cinemaChip:focus {
+    background: #19335e;
+    border-color: #3b82f6;
+}
+QLabel#cinemaTitle { font-size: 43px; font-weight: 750; }
+QWidget#cinemaHero QLabel#moviePoster {
+    background: #191f2b;
+    border: 1px solid #495568;
+    border-radius: 9px;
+}
+QLabel#cinemaRating { color: #ffcb68; font-size: 19px; font-weight: 700; }
+QWidget#cinemaInformation { border-left: 1px solid #272e3b; }
+QWidget#cinemaInfoLabel { background: transparent; border-bottom: 1px solid #272e3b; }
+QLabel#cinemaInfoIcon { color: #a9c8ff; font-size: 17px; }
+QLabel#cinemaInfoName { color: #cbd5e1; }
+QLabel#cinemaField { border-bottom: 1px solid #272e3b; padding: 7px 0; color: #f8fafc; }
+QPushButton#cinemaCollection { color: #79aaff; background: #11151e; text-align: left; }
+QWidget#cinemaDirectors { background: transparent; border-bottom: 1px solid #272e3b; }
+QPushButton#cinemaDirector { color: #79aaff; background: transparent; border-color: transparent; text-align: left; padding: 5px 0; }
+QPushButton#cinemaDirector:hover, QPushButton#cinemaDirector:focus { color: #b6d2ff; border-color: #3b82f6; }
+QWidget#cinemaHero QPushButton { border-radius: 16px; }
+QWidget#cinemaHero QPushButton#cinemaWatch {
+    background: #46d493;
+    color: #072318;
+    border-color: #46d493;
+    font-weight: 700;
+}
+QWidget#cinemaHero QPushButton#cinemaWatch:hover,
+QWidget#cinemaHero QPushButton#cinemaWatch:focus {
+    background: #67e5aa;
+    border-color: #8bf0bf;
+}
 QWidget#movieHero QLabel { background: transparent; }
 QWidget#movieHero QLabel#moviePoster {
     background: #1b2535;
     border-radius: 8px;
     color: #b6c4d6;
 }
-QLabel#movieTitle { font-size: 34px; font-weight: 750; }
+QLabel#movieTitle { font-size: 39px; font-weight: 750; }
 QLabel#movieMeta { color: #d3e2ef; font-weight: 600; }
-QLabel#movieOverview { font-size: 15px; color: #e0e8f4; }
+QLabel#movieOverview { font-size: 18px; color: #e0e8f4; }
 QLabel#movieFacts { color: #a7b3c9; }
 QPushButton#seasonToggle {
     text-align: left;
@@ -109,13 +180,35 @@ QPushButton#seasonToggle {
     font-weight: 600;
     padding: 11px 13px;
 }
-QPushButton#seasonToggle:checked, QPushButton#seasonToggle:hover {
-    background: #25384a;
-    border-color: #48736e;
+QPushButton#seasonToggle:hover { background: #19283c; border-color: #4a6384; }
+QPushButton#seasonToggle[hasAvailability="true"] { padding-right: 115px; }
+QPushButton#seasonToggle:checked {
+    background: #102441;
+    border-color: #3b82f6;
+}
+QWidget#seasonBrowser, QScrollArea#seasonScroll { background: #0b111b; }
+QScrollArea#seasonScroll { border: 0; }
+QWidget#seasonBrowser QLabel#sectionTitle { background: transparent; }
+QPushButton#episodeDownload, QPushButton#episodePlay {
+    background: #121e30;
+    color: #b6d2ff;
+    border-color: #3b5984;
+    border-radius: 17px;
+    min-width: 34px;
+    min-height: 34px;
+    padding: 0;
+    font-size: 19px;
+}
+QPushButton#episodeDownload:hover, QPushButton#episodeDownload:focus,
+QPushButton#episodePlay:hover, QPushButton#episodePlay:focus {
+    background: #2563eb;
+    color: #f8fafc;
+    border-color: #3b82f6;
 }
 QWidget#episodeCard { background: #161f2e; border: 1px solid #293749; border-radius: 8px; }
 QWidget#episodeText, QWidget#episodeCard QLabel { background: transparent; }
-QLabel#episodeTitle { font-size: 16px; font-weight: 700; }
+QWidget#episodeCard QLabel#episodeStill { background: #101927; border-radius: 6px; color: #94a3b8; }
+QLabel#episodeTitle { font-size: 19px; font-weight: 700; }
 QLabel#episodeAvailable, QLabel#seasonIncomplete {
     border-radius: 5px;
     padding: 3px 8px;
@@ -124,6 +217,23 @@ QLabel#episodeAvailable, QLabel#seasonIncomplete {
 QLabel#episodeAvailable {
     background: #143d31;
     color: #d4f7e6;
+}
+QWidget#cinemaHero QLabel#seriesAiringStatus {
+    border-radius: 6px;
+    padding: 3px 8px;
+    font-weight: 700;
+}
+QWidget#cinemaHero QLabel#seriesAiringStatus[airingState="airing"] {
+    background: #46d493;
+    color: #072318;
+}
+QWidget#cinemaHero QLabel#seriesAiringStatus[airingState="ended"] {
+    background: #cbd5e1;
+    color: #1e293b;
+}
+QWidget#cinemaHero QLabel#seriesAiringStatus[airingState="upcoming"] {
+    background: #93c5fd;
+    color: #172554;
 }
 QLabel#seasonIncomplete {
     background: #46351d;

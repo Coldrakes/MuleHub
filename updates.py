@@ -29,7 +29,18 @@ def check_for_update(current, channel):
     installed = version_key(current)
     if installed is None:
         raise ServiceError("La versión instalada tiene un formato desconocido.")
-    releases = request(f"https://api.github.com/repos/{REPOSITORY}/releases?per_page=100")
+    try:
+        releases = request(
+            f"https://api.github.com/repos/{REPOSITORY}/releases?per_page=100",
+            user_agent="MuleHub",
+        )
+    except ServiceError as error:
+        if error.status in (401, 404):
+            raise ServiceError(
+                "GitHub no permite consultar las versiones públicas de MuleHub.",
+                error.status,
+            ) from None
+        raise
     if not isinstance(releases, list):
         raise ServiceError("GitHub no devolvió una lista de versiones válida.")
     candidates = []
@@ -37,6 +48,7 @@ def check_for_update(current, channel):
         tag = release.get("tag_name", "")
         key = version_key(tag)
         if (key is None or key <= installed or release.get("draft")
+                or (channel == "beta" and key[3] == 0)
                 or (channel == "stable" and (key[3] != 3 or release.get("prerelease")))):
             continue
         version = tag.removeprefix("v")

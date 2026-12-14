@@ -1,9 +1,11 @@
+import json
 import os
 import re
 import stat
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import date
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 from services import EPISODE_MARKER, RESOLUTION_MARKER, VIDEO_EXTENSIONS, OperationCancelled, ServiceError, check_cancelled, normalize, titles, video_resolution, year
 
@@ -36,6 +38,45 @@ class LibraryEntry:
 class LibraryScan:
     entries: list[LibraryEntry]
     unreadable: int
+
+
+def load_library_index(path, locations):
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    if data["version"] != 1 or data["locations"] != [list(location) for location in locations]:
+        return None
+    entries = []
+    for row in data["entries"]:
+        entry = LibraryEntry(**{**row, "path": Path(row["path"])})
+        if not all(isinstance(value, str) for value in (entry.kind, entry.title, entry.year, entry.resolution)):
+            raise ValueError("Entrada inválida en el índice de la biblioteca.")
+        if any(value is not None and type(value) is not int for value in (entry.season, entry.episode)):
+            raise ValueError("Episodio inválido en el índice de la biblioteca.")
+        entries.append(entry)
+    if type(data["unreadable"]) is not int or data["unreadable"] < 0:
+        raise ValueError("Recuento inválido en el índice de la biblioteca.")
+    return LibraryScan(entries, data["unreadable"])
+
+
+def save_library_index(path, locations, scan):
+    data = {
+        "version": 1,
+        "locations": locations,
+        "entries": [{**asdict(entry), "path": str(entry.path)} for entry in scan.entries],
+        "unreadable": scan.unreadable,
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as file:
+            temporary = Path(file.name)
+            json.dump(data, file, ensure_ascii=False, separators=(",", ":"))
+        temporary.replace(path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 class LibraryInventory:

@@ -43,8 +43,10 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def request(url, token="", body=None, method=None, binary=False):
+def request(url, token="", body=None, method=None, binary=False, *, user_agent=None, timeout=12):
     headers = {"Accept": "application/json"}
+    if user_agent:
+        headers["User-Agent"] = user_agent
     if token:
         headers["Authorization"] = f"Bearer {token}"
     if body is not None:
@@ -52,7 +54,7 @@ def request(url, token="", body=None, method=None, binary=False):
     payload = json.dumps(body).encode() if body is not None else None
     try:
         with build_opener(NoRedirect()).open(
-            Request(url, payload, headers, method=method), timeout=12
+            Request(url, payload, headers, method=method), timeout=timeout
         ) as response:
             data = response.read()
             return data if binary else json.loads(data) if data else None
