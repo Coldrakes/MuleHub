@@ -10,10 +10,10 @@
 AppId={{6433C980-FE0C-4D56-8230-58D312F405BC}
 AppName=MuleHub
 AppVersion={#MuleHubVersion}
-DefaultDirName={localappdata}\Programs\MuleHub
+DefaultDirName={commonpf64}\MuleHub
 DefaultGroupName=MuleHub
 UninstallDisplayIcon={app}\MuleHub.exe
-PrivilegesRequired=lowest
+PrivilegesRequired=admin
 ArchitecturesAllowed=x64compatible
 CloseApplications=yes
 RestartApplications=no

@@ -4,7 +4,7 @@ Aplicación de escritorio para Windows que consulta películas y series en TMDB 
 
 ## Puesta en marcha
 
-En Windows x64, abre el instalador de MuleHub publicado en [GitHub Releases](https://github.com/Coldrakes/MuleHub/releases). Si no detecta una instalación de aMule, ofrece instalar la versión oficial que incluye la API y la interfaz web. En una instalación nueva, abre **Preferencias → Controles remotos** de aMule, activa las conexiones externas y el inicio de **amuleapi**, configura las contraseñas de conexión externa y de administrador de la API, conserva la dirección `127.0.0.1` y reinicia aMule. Luego guarda la contraseña de administrador en MuleHub. Desde **Ajustes → General → Abrir interfaz web de aMule** puedes acceder al navegador.
+En Windows x64, abre el instalador de MuleHub publicado en [GitHub Releases](https://github.com/Coldrakes/MuleHub/releases). El instalador solicita permisos de administrador al iniciarse y propone `Archivos de programa\MuleHub`. Puedes elegir otra carpeta durante la instalación. Si no detecta una instalación de aMule, ofrece instalar la versión oficial que incluye la API y la interfaz web. En una instalación nueva, abre **Preferencias → Controles remotos** de aMule, activa las conexiones externas y el inicio de **amuleapi**, configura las contraseñas de conexión externa y de administrador de la API, conserva la dirección `127.0.0.1` y reinicia aMule. Luego guarda la contraseña de administrador en MuleHub. Desde **Ajustes → General → Abrir interfaz web de aMule** puedes acceder al navegador.
 
 En PowerShell, desde la raíz del proyecto y con Python 3.10 o posterior:
 
