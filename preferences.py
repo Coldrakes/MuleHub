@@ -9,7 +9,7 @@ from PySide6.QtCore import QDir, QSettings, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout,
-    QLabel, QLineEdit, QPushButton, QTabWidget, QVBoxLayout, QWidget,
+    QLabel, QLineEdit, QPushButton, QScrollArea, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from services import ServiceError, validate_mule_url
@@ -126,6 +126,7 @@ class OptionsPage(QWidget):
         self.resolution.addItems(RESOLUTIONS)
         self.resolution.setCurrentText(preferences.resolution)
         self.auto_download = QCheckBox("Descargar el mejor resultado sin confirmación")
+        self.auto_download.setToolTip(self.auto_download.text())
         self.auto_download.setChecked(preferences.auto_download)
         self.movies_directory = QLineEdit(preferences.movies_directory)
         self.series_directory = QLineEdit(preferences.series_directory)
@@ -136,6 +137,7 @@ class OptionsPage(QWidget):
         buttons.rejected.connect(self.reset_fields)
         settings = QWidget()
         layout = QFormLayout(settings)
+        self.general_form = layout
         for label, field in (
             ("Token de lectura de TMDB", self.token), ("URL de aMule", self.url),
             ("Contraseña de amuleapi", self.password), ("Red", self.network),
@@ -143,10 +145,10 @@ class OptionsPage(QWidget):
             ("Descarga", self.auto_download),
         ):
             layout.addRow(label, field)
-        open_web = QPushButton("Abrir interfaz web de aMule")
-        open_web.setToolTip("Activa amuleapi y configura su contraseña Admin en los controles remotos de aMule.")
-        open_web.clicked.connect(self.open_mule_web)
-        layout.addRow("", open_web)
+        self.open_web_button = QPushButton("Abrir interfaz web de aMule")
+        self.open_web_button.setToolTip("Activa amuleapi y configura su contraseña Admin en los controles remotos de aMule.")
+        self.open_web_button.clicked.connect(self.open_mule_web)
+        layout.addRow("", self.open_web_button)
         for name, field in (("Carpeta de películas", self.movies_directory), ("Carpeta de series", self.series_directory)):
             field.setPlaceholderText(preferences.library_directory or name)
             field.setToolTip(r"Puedes escribir una ruta de red completa, por ejemplo \\servidor\biblioteca.")
@@ -158,7 +160,11 @@ class OptionsPage(QWidget):
             row.addWidget(browse)
             layout.addRow(name, row)
         self.tabs = QTabWidget()
-        self.tabs.addTab(settings, "General")
+        general_scroll = QScrollArea()
+        general_scroll.setFrameStyle(0)
+        general_scroll.setWidgetResizable(True)
+        general_scroll.setWidget(settings)
+        self.tabs.addTab(general_scroll, "General")
         if scan_panel is not None:
             self.tabs.addTab(scan_panel, "Escaneo de la biblioteca")
         outer = QVBoxLayout(self)
@@ -171,6 +177,18 @@ class OptionsPage(QWidget):
         self.message.setWordWrap(True)
         outer.addWidget(self.message)
         outer.addWidget(buttons)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        compact = self.width() < 1155
+        wrap = QFormLayout.RowWrapPolicy.WrapAllRows if compact else QFormLayout.RowWrapPolicy.DontWrapRows
+        if self.general_form.rowWrapPolicy() != wrap:
+            self.general_form.setRowWrapPolicy(wrap)
+        label = "Descarga automática" if compact else self.auto_download.toolTip()
+        if self.auto_download.text() != label:
+            self.auto_download.setText(label)
+            self.open_web_button.setText("Abrir aMule web" if compact else "Abrir interfaz web de aMule")
+            self.general_form.labelForField(self.token).setText("Token de TMDB" if compact else "Token de lectura de TMDB")
 
     def open_mule_web(self):
         url = self.url.text().strip() or self.preferences.mule_url

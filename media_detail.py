@@ -349,9 +349,9 @@ class CinemaPage(MediaPage):
         self.cast_empty.setText("Reparto no disponible.")
         self.cast_layout.addWidget(self.cast_empty)
 
-        panel = QWidget()
-        panel.setObjectName("cinemaInformation")
-        self.info = QFormLayout(panel)
+        self.info_panel = QWidget()
+        self.info_panel.setObjectName("cinemaInformation")
+        self.info = QFormLayout(self.info_panel)
         self.info.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         self.info.setContentsMargins(20, 12, 16, 15)
         self.info.setHorizontalSpacing(14)
@@ -389,7 +389,7 @@ class CinemaPage(MediaPage):
             self.info.addRow(self.info_label("▤", "Temporadas"), self.season_count)
         self.body = QBoxLayout(QBoxLayout.Direction.LeftToRight)
         self.body.addWidget(self.cast_panel, 3)
-        self.body.addWidget(panel, 1)
+        self.body.addWidget(self.info_panel, 1)
         layout = self.widget().layout()
         layout.removeItem(self.overview_layout)
         layout.insertLayout(layout.count() - 1, self.body)
@@ -425,17 +425,20 @@ class CinemaPage(MediaPage):
         field = self.fields["Resolución disponible"]
         field.setText(resolution)
         self.info.setRowVisible(field, bool(resolution))
+        self.layout_information()
 
     def set_collection(self, identifier=None, name=""):
         self.collection_id = identifier
         self.collection.setText(name)
         self.info.setRowVisible(self.collection, bool(identifier and name))
+        self.layout_information()
 
     def adapt(self, compact):
         super().adapt(compact)
         if not compact:
             self.poster.setFixedSize(248, 372)
-        self.body.setDirection(QBoxLayout.Direction.TopToBottom if compact else QBoxLayout.Direction.LeftToRight)
+        self.layout_information()
+        self.layout_actions()
         self.layout_chips()
 
     def fit_title(self):
@@ -443,9 +446,36 @@ class CinemaPage(MediaPage):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self.actions.setDirection(QBoxLayout.Direction.TopToBottom if self.viewport().width() < 450
-                                  else QBoxLayout.Direction.LeftToRight)
+        self.layout_information()
+        self.layout_actions()
         self.layout_chips()
+
+    def layout_information(self):
+        if not hasattr(self, "info_panel"):
+            return
+        available = self.viewport().width() - 9 - max(0, self.body.spacing())
+        normal_width = available // 4
+        widest = min(available * 45 // 100, available - 340)
+        width = max(normal_width, self.info.minimumSize().width())
+        if not self.compact:
+            while width <= widest:
+                height = self.info.heightForWidth(width)
+                if 0 <= height <= 440:
+                    self.body.setDirection(QBoxLayout.Direction.LeftToRight)
+                    self.info_panel.setMinimumWidth(width if width > normal_width else 0)
+                    return
+                width += 24
+        self.info_panel.setMinimumWidth(0)
+        self.body.setDirection(QBoxLayout.Direction.BottomToTop)
+
+    def layout_actions(self):
+        margins = self.hero_layout.contentsMargins()
+        available = self.viewport().width() - margins.left() - margins.right()
+        buttons = [self.actions.itemAt(index).widget() for index in range(self.actions.count())]
+        widths = [button.minimumSizeHint().width() for button in buttons if button and not button.isHidden()]
+        required = sum(widths) + max(0, len(widths) - 1) * max(0, self.actions.spacing())
+        vertical = self.viewport().width() < 450 or (self.compact and required > available)
+        self.actions.setDirection(QBoxLayout.Direction.TopToBottom if vertical else QBoxLayout.Direction.LeftToRight)
 
     def layout_chips(self):
         while self.chips.count():
@@ -513,6 +543,9 @@ class CinemaPage(MediaPage):
         self.layout_chips()
         date = QDate.fromString(item.get("release_date") or item.get("first_air_date") or "", Qt.DateFormat.ISODate)
         language = item.get("original_language")
+        language_name = (QLocale(language).nativeLanguageName() or language) if language else ""
+        if language == "si":
+            language_name = "Cingalés"
         countries = ", ".join(country["name"] for country in item.get("production_countries", []) if country.get("name"))
         if not countries:
             countries = ", ".join(item.get("origin_country") or ())
@@ -520,20 +553,18 @@ class CinemaPage(MediaPage):
             "Estreno": locale.toString(date, "d 'de' MMMM 'de' yyyy") if date.isValid() else "",
             "Duración": duration,
             "País": countries,
-            "Idioma original": QLocale(language).nativeLanguageName() or language if language else "",
+            "Idioma original": language_name,
             "Productora": ", ".join(company["name"] for company in item.get("production_companies", []) if company.get("name")),
         }
         for label, value in values.items():
             if label in self.fields:
                 self.fields[label].setText(value or "Sin datos")
         self.show_directors(item.get("credits", {}).get("crew", []))
-        if self.kind == "movie" and self.collection is not None:
-            collection = item.get("belongs_to_collection") or {}
-            self.set_collection(collection.get("id"), collection.get("name") or "")
         if self.kind == "tv":
             count = item.get("number_of_seasons")
             self.season_count.setText(str(count) if count else "")
             self.info.setRowVisible(self.season_count, bool(count))
+        self.layout_information()
 
     def show_directors(self, crew):
         self.show_people(self.directors, self.director_buttons, (person for person in crew

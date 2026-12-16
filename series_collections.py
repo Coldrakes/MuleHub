@@ -2,7 +2,7 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlencode
 
-from services import ServiceError, check_cancelled, request
+from services import ServiceError, check_cancelled, request, title
 from version import VERSION
 
 
@@ -150,3 +150,93 @@ def load_series_collection_parts(catalog, collection, origin):
             if item and item.get("id"):
                 parts.setdefault(item["id"], item)
     return list(parts.values())
+
+
+def wikidata_bindings(catalog, query):
+    check_cancelled(catalog.stop_event)
+    data = request(
+        "https://query.wikidata.org/sparql?" + urlencode({"query": query, "format": "json"}),
+        user_agent=f"MuleHub/{VERSION} (https://github.com/Coldrakes/MuleHub)",
+        timeout=10,
+    )
+    return data.get("results", {}).get("bindings", [])
+
+
+def load_franchise(catalog, item):
+    kind = item["media_type"]
+    identifier = int(item["id"])
+    external = item.get("external_ids") or {}
+    imdb = external.get("imdb_id") or item.get("imdb_id") or ""
+    tmdb_property = "P4983" if kind == "tv" else "P4947"
+    identifiers = [f'(wdt:{tmdb_property} "{identifier}")']
+    if re.fullmatch(r"tt[0-9]+", imdb):
+        identifiers.append(f'(wdt:P345 "{imdb}")')
+    tvdb = str(external.get("tvdb_id") or "")
+    if kind == "tv" and re.fullmatch(r"[1-9][0-9]*", tvdb):
+        identifiers.append(f'(wdt:P4835 "{tvdb}")')
+    query = f"""
+SELECT DISTINCT ?group ?groupLabel ?priority WHERE {{
+  VALUES (?identifier ?value) {{ {' '.join(identifiers)} }}
+  ?origin ?identifier ?value .
+  {{
+    ?origin (wdt:P179|wdt:P361|^wdt:P527)?/wdt:P8345 ?group .
+    BIND(0 AS ?priority)
+  }} UNION {{
+    ?origin wdt:P179 ?group .
+    BIND(1 AS ?priority)
+  }}
+  SERVICE wikibase:label {{ bd:serviceParam wikibase:language "es,en". }}
+}}
+ORDER BY ?priority ?group
+LIMIT 8
+"""
+    groups = {}
+    for row in wikidata_bindings(catalog, query):
+        identifier = row["group"]["value"].rsplit("/", 1)[-1]
+        if re.fullmatch(r"Q[1-9][0-9]*", identifier):
+            label = row.get("groupLabel", {}).get("value", "")
+            if not label or re.fullmatch(r"Q[0-9]+", label):
+                label = f"Saga de {title(item)}"
+            groups.setdefault(identifier, label)
+    if not groups:
+        return load_series_collection(catalog, item) if kind == "tv" else None
+    return {"name": next(iter(groups.values())), "groups": groups}
+
+
+def load_franchise_parts(catalog, collection, origin):
+    if "groups" not in collection:
+        parts = load_series_collection_parts(catalog, collection, origin)
+        return {**collection, "parts": [{**item, "media_type": "tv"} for item in parts]}
+    groups = collection["groups"]
+    origin_key = origin["media_type"], origin["id"]
+    query = f"""
+SELECT DISTINCT ?group ?movie ?tv WHERE {{
+  VALUES ?group {{ {' '.join(f'wd:{group}' for group in groups)} }}
+  ?group (^wdt:P179|^wdt:P8345|^wdt:P361|wdt:P527)/(^wdt:P179|^wdt:P8345|^wdt:P361|wdt:P527)? ?member .
+  {{ ?member wdt:P4947 ?movie . }} UNION {{ ?member wdt:P4983 ?tv . }}
+}}
+LIMIT 150
+"""
+    grouped_members = {}
+    for row in wikidata_bindings(catalog, query):
+        group = row["group"]["value"].rsplit("/", 1)[-1]
+        for field, kind in (("movie", "movie"), ("tv", "tv")):
+            value = row.get(field, {}).get("value", "")
+            if re.fullmatch(r"[1-9][0-9]*", value) and (kind, int(value)) != origin_key:
+                grouped_members.setdefault(group, set()).add((kind, int(value)))
+    group = next((identifier for identifier in groups if identifier in grouped_members), None)
+    if group is None:
+        return {**collection, "parts": [origin]}
+    def fetch(member):
+        kind, identifier = member
+        try:
+            item = catalog.get(f"{kind}/{identifier}")
+        except ServiceError as error:
+            if error.status != 404:
+                raise
+            return None
+        return {**item, "media_type": kind}
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        parts = [item for item in executor.map(fetch, sorted(grouped_members[group])) if item and item.get("id")]
+    return {**collection, "name": groups[group], "parts": [origin, *parts]}

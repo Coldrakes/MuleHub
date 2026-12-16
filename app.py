@@ -11,7 +11,7 @@ from threading import Event, Thread
 from PySide6.QtCore import QDate, QEasingCurve, QPoint, QPropertyAnimation, QRectF, QSize, QStandardPaths, QTimer, Qt, QUrl
 from PySide6.QtGui import QColor, QDesktopServices, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
-    QApplication, QButtonGroup, QComboBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
+    QApplication, QBoxLayout, QButtonGroup, QComboBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
     QListView, QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QStyledItemDelegate,
     QSizePolicy, QStackedWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
@@ -29,7 +29,7 @@ from media_detail import CinemaPage, SeriesPage, image_path, portrait_icon
 from organizer import Organizer
 from preferences import OptionsPage, PreferenceStore
 from requests_view import TransferTable, compact_table, table_item
-from series_collections import known_series_collection, load_series_collection, load_series_collection_parts
+from series_collections import known_series_collection, load_franchise, load_franchise_parts
 from services import Catalog, Mule, ServiceError, normalize, request, title, titles, year
 from updates import RELEASES_URL, check_for_update
 from version import VERSION
@@ -229,6 +229,12 @@ class Window(QWidget):
         self.local_metadata_jobs = {}
         self.series_collections = {}
         self.series_collection_jobs = {}
+        self.movie_franchises = {}
+        self.movie_franchise_jobs = {}
+        self.online_details = {}
+        self.detail_backdrop_job = None
+        self.detail_backdrops = {}
+        self.episode_jobs = {}
         self.library_scan_executor = ThreadPoolExecutor(max_workers=1)
         self.organizer_executor = ThreadPoolExecutor(max_workers=1)
         data = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.GenericDataLocation)
@@ -448,6 +454,7 @@ class Window(QWidget):
         queue_layout.addWidget(self.review_button, alignment=Qt.AlignmentFlag.AlignLeft)
         self.download_heading = QLabel("Descargas de aMule · Actualización cada minuto")
         self.download_heading.setObjectName("muted")
+        self.download_heading.setWordWrap(True)
         download_header = QHBoxLayout()
         download_header.addWidget(self.download_heading, 1)
         self.scan_download_button = QPushButton("Escanear fichero")
@@ -535,13 +542,15 @@ class Window(QWidget):
         self.collection_heading.setTextFormat(Qt.TextFormat.PlainText)
         self.collection_heading.setWordWrap(True)
         self.collection_heading.setObjectName("sectionTitle")
-        collection_header = QHBoxLayout()
-        collection_header.addWidget(self.collection_heading, 1)
-        collection_header.addWidget(collection_back)
+        self.collection_header = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        self.collection_header.addWidget(self.collection_heading, 1)
+        collection_actions = QHBoxLayout()
+        collection_actions.addWidget(collection_back)
         clear_collection = QPushButton("Quitar filtro")
-        clear_collection.clicked.connect(lambda: self.leave_collection(self.collection_context["kind"]))
-        collection_header.addWidget(clear_collection)
-        collection_layout.addLayout(collection_header)
+        clear_collection.clicked.connect(lambda: self.leave_collection())
+        collection_actions.addWidget(clear_collection)
+        self.collection_header.addLayout(collection_actions)
+        collection_layout.addLayout(self.collection_header)
         self.collection_summary = QLabel()
         self.collection_summary.setTextFormat(Qt.TextFormat.PlainText)
         self.collection_summary.setWordWrap(True)
@@ -576,10 +585,10 @@ class Window(QWidget):
         search_layout.addWidget(self.discover.more, alignment=Qt.AlignmentFlag.AlignHCenter)
         self.catalog_page.verticalScrollBar().valueChanged.connect(self.queue_visible_discover_artwork)
         self.results.verticalScrollBar().valueChanged.connect(self.queue_visible_discover_artwork)
-        body = QHBoxLayout()
-        body.addWidget(self.pages, 1)
-        body.addWidget(self.discover.panel)
-        content_layout.addLayout(body, 1)
+        self.page_body = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        self.page_body.addWidget(self.pages, 1)
+        self.page_body.addWidget(self.discover.panel)
+        content_layout.addLayout(self.page_body, 1)
         self.discover.update_visibility()
         content_layout.addWidget(self.status)
         content_layout.addWidget(self.update_notice, alignment=Qt.AlignmentFlag.AlignRight)
@@ -618,6 +627,8 @@ class Window(QWidget):
         compact = content_width < 790
         if compact != self.compact_layout:
             self.compact_layout = compact
+            self.page_body.setDirection(QBoxLayout.Direction.BottomToTop if compact else QBoxLayout.Direction.LeftToRight)
+            self.collection_header.setDirection(QBoxLayout.Direction.TopToBottom if compact else QBoxLayout.Direction.LeftToRight)
             self.movie_page.adapt(compact)
             self.series_page.adapt(compact)
             if self.detail_item:
@@ -635,7 +646,15 @@ class Window(QWidget):
             for view in self.shelves:
                 self.size_cards(view)
         if hasattr(self, "discover"):
-            self.discover.panel.setFixedWidth(min(285, max(170, (content_width - 35) // 2)))
+            panel = self.discover.panel
+            if compact:
+                panel.setMinimumWidth(0)
+                panel.setMaximumWidth(16777215)
+                panel.setFixedHeight(max(145, min(300, self.height() * 2 // 5)))
+            else:
+                panel.setFixedWidth(min(285, max(170, (content_width - 35) // 2)))
+                panel.setMinimumHeight(0)
+                panel.setMaximumHeight(16777215)
             QTimer.singleShot(0, self.queue_visible_discover_artwork)
             QTimer.singleShot(0, self.discover.fill_result_viewport)
 
@@ -664,6 +683,15 @@ class Window(QWidget):
                 job.cancel()
             self.series_collection_jobs.clear()
             self.series_collections.clear()
+            for job in self.movie_franchise_jobs.values():
+                job.cancel()
+            self.movie_franchise_jobs.clear()
+            self.movie_franchises.clear()
+            self.online_details.clear()
+            for job in self.episode_jobs.values():
+                job.cancel()
+            self.episode_jobs.clear()
+            self.movie_page.set_collection()
             self.series_page.set_collection()
             self.coverage = {key: value for key, value in self.coverage.items() if value is not None}
             self.refresh_availability()
@@ -739,7 +767,10 @@ class Window(QWidget):
             self.refresh_availability()
         self.update_available_metadata()
         self.update_series_collections()
-        if not (self.library_job or self.coverage_jobs or self.local_metadata_jobs or self.series_collection_jobs):
+        self.update_movie_franchises()
+        self.update_episode_jobs()
+        if not (self.library_job or self.coverage_jobs or self.local_metadata_jobs
+                or self.series_collection_jobs or self.movie_franchise_jobs or self.episode_jobs):
             self.library_timer.stop()
 
     def render_library(self):
@@ -1716,6 +1747,19 @@ class Window(QWidget):
         return self.artwork.get(path)
 
     def update_artwork(self):
+        backdrop_job = self.detail_backdrop_job
+        if backdrop_job and backdrop_job[1].done():
+            path, job = backdrop_job
+            self.detail_backdrop_job = None
+            backdrop = job.result()
+            if backdrop:
+                self.detail_backdrops[path] = backdrop
+                if len(self.detail_backdrops) > 8:
+                    self.detail_backdrops.pop(next(iter(self.detail_backdrops)))
+            page = self.pages.currentWidget()
+            if (page in (self.movie_page, self.series_page) and self.detail_item
+                    and self.detail_item.get("backdrop_path") == path):
+                page.set_backdrop(backdrop)
         updated = set()
         for path, future in list(self.artwork_jobs.items()):
             if not future.done():
@@ -1728,6 +1772,10 @@ class Window(QWidget):
                     updated.add(path)
             except ServiceError:
                 continue
+        if not self.artwork_jobs and not self.detail_backdrop_job:
+            self.artwork_timer.stop()
+        if not updated:
+            return
         for view in (self.results, self.available_results, self.recommendations, self.collection_cards, *self.shelves):
             for row in range(view.count()):
                 card = view.item(row)
@@ -1747,8 +1795,6 @@ class Window(QWidget):
             self.show_poster(self.detail_item)
         while len(self.artwork) > 100:
             self.artwork.pop(next(iter(self.artwork)))
-        if not self.artwork_jobs:
-            self.artwork_timer.stop()
 
     def show_poster(self, item):
         page = self.movie_page if item["media_type"] == "movie" else self.series_page
@@ -1765,13 +1811,13 @@ class Window(QWidget):
         if self.pages.currentWidget() not in (self.movie_page, self.series_page) or not self.detail_item:
             return
         kind = self.detail_item["media_type"]
+        collections = self.series_collections if kind == "tv" else self.movie_franchises
+        collection = collections.get(collection_id)
+        if not collection:
+            return
         previous = self.collection_context if self.return_page == self.collection_page else None
-        if previous and previous["kind"] == kind and (
-            previous["id"] == collection_id or (
-                kind == "tv" and any(part["id"] == collection_id for part in previous["data"]["parts"])
-            )
-        ):
-            self.display_collection(previous)
+        if previous and previous["data"] is collection:
+            self.display_collection({**previous, "visible_kind": kind})
             return
         token = self.preferences.catalog_token
         origin, return_page = self.detail_item, self.return_page
@@ -1782,28 +1828,46 @@ class Window(QWidget):
                 "origin": origin, "return_page": return_page, "previous": previous,
             })
 
-        if kind == "tv":
-            collection = self.series_collections.get(collection_id)
-            if not collection:
-                return
-            if "parts" in collection:
-                loaded(collection)
-                return
-
-            def loaded_parts(parts):
-                collection["parts"] = parts
-                for part in parts:
-                    self.series_collections.setdefault(part["id"], collection)
-                loaded(collection)
-
-            self.run(
-                "Cargando series de la saga…",
-                lambda: load_series_collection_parts(Catalog(token, self.stop_event), collection, origin),
-                loaded_parts,
-            )
+        if "parts" in collection:
+            loaded(collection)
             return
 
-        self.run("Cargando saga…", lambda: Catalog(token, self.stop_event).get(f"collection/{int(collection_id)}"), loaded)
+        def loaded_parts(result):
+            collection.update(result)
+            for part in collection["parts"]:
+                index = self.series_collections if part["media_type"] == "tv" else self.movie_franchises
+                if "groups" in collection or not index.get(part["id"]):
+                    index[part["id"]] = collection
+            loaded(collection)
+
+        self.run(
+            "Cargando títulos de la saga…",
+            lambda: load_franchise_parts(Catalog(token, self.stop_event), collection, origin),
+            loaded_parts, page_loading=True,
+        )
+
+    def show_movie_franchise(self, movie_id):
+        collection = self.movie_franchises.get(movie_id)
+        if collection:
+            self.movie_page.set_collection(movie_id, collection["name"])
+        else:
+            self.movie_page.set_collection()
+
+    def update_movie_franchises(self):
+        for movie_id, job in tuple(self.movie_franchise_jobs.items()):
+            if not job.done():
+                continue
+            del self.movie_franchise_jobs[movie_id]
+            try:
+                collection = job.result()
+            except (ServiceError, OSError, KeyError, TypeError, ValueError) as error:
+                record_error("Consulta de franquicia de películas", error)
+                continue
+            existing = self.movie_franchises.get(movie_id)
+            if not existing or "parts" not in existing:
+                self.movie_franchises[movie_id] = collection
+            if self.pages.currentWidget() == self.movie_page and self.detail_item:
+                self.show_movie_franchise(self.detail_item.get("id"))
 
     def show_series_collection(self, series_id):
         if series_id not in self.series_collections:
@@ -1827,23 +1891,25 @@ class Window(QWidget):
             except (ServiceError, OSError, KeyError, TypeError, ValueError) as error:
                 record_error("Consulta de saga de series", error)
                 continue
-            self.series_collections[series_id] = collection
-            if collection:
-                for identifier in collection["ids"]:
-                    if not self.series_collections.get(identifier):
-                        self.series_collections[identifier] = collection
+            existing = self.series_collections.get(series_id)
+            if not existing or "parts" not in existing:
+                self.series_collections[series_id] = collection
+                if collection:
+                    for identifier in collection.get("ids", ()):
+                        if not self.series_collections.get(identifier):
+                            self.series_collections[identifier] = collection
             if self.pages.currentWidget() == self.series_page and self.detail_item:
                 self.show_series_collection(self.detail_item.get("id"))
 
     def display_collection(self, context):
         self.collection_context = context
         collection = context["data"]
-        kind = context["kind"]
+        kind = context.get("visible_kind", context["kind"])
         label = "Series" if kind == "tv" else "Películas"
         date_key = "first_air_date" if kind == "tv" else "release_date"
         parts = [
             {**part, "media_type": kind} for part in collection.get("parts", [])
-            if part.get("id")
+            if part.get("id") and part.get("media_type", context["kind"]) == kind
         ]
         parts.sort(key=lambda part: (not part.get(date_key), part.get(date_key) or "", title(part)))
         self.collection_heading.setText(collection.get("name") or f"Saga de {label.lower()}")
@@ -1855,10 +1921,13 @@ class Window(QWidget):
         self.discover.update_visibility()
         self.status.setText("" if parts else "No hay títulos disponibles para esta saga.")
 
-    def leave_collection(self, kind):
-        self.collection_context = None
-        self.discover.open_media_filters(kind, {})
+    def leave_collection(self, kind=None):
+        context = self.collection_context
+        if context is None:
+            return
+        self.discover.open_media_filters(kind or context.get("visible_kind", context["kind"]), {})
         self.load_catalog("")
+        self.collection_context = None
 
     def back_from_collection(self):
         if not self.collection_context or self.timer.isActive():
@@ -1944,6 +2013,7 @@ class Window(QWidget):
         page.set_cast_available(False)
         if movie:
             page.download_button.setVisible(resolved)
+            self.show_movie_franchise(item.get("id"))
         else:
             self.series_page.reset_seasons()
             self.series_page.set_automatic(resolved and self.preferences.auto_download)
@@ -1959,7 +2029,30 @@ class Window(QWidget):
             self.show_detail((data["item"], read_local_image(path, "backdrop")), page)
             return
         token = self.preferences.catalog_token
-        matching = self.inventory.matching(item) if movie else []
+        cached = self.online_details.get((item["media_type"], item["id"]))
+        if cached:
+            self.show_online_detail(cached, page, token)
+        else:
+            self.run(
+                "Cargando ficha de TMDB…",
+                lambda: fetch_details(Catalog(token, self.stop_event), item),
+                lambda details: self.show_online_detail(details, page, token),
+                page_loading=True,
+            )
+
+    def show_online_detail(self, item, page, token):
+        self.online_details[item["media_type"], item["id"]] = item
+        if len(self.online_details) > 24:
+            self.online_details.pop(next(iter(self.online_details)))
+        path = image_path(item.get("backdrop_path"))
+        backdrop = self.detail_backdrops.get(path, b"")
+        if path and not backdrop and (not self.detail_backdrop_job or self.detail_backdrop_job[0] != path):
+            if self.detail_backdrop_job:
+                self.detail_backdrop_job[1].cancel()
+            self.detail_backdrop_job = (path, self.discover_executor.submit(fetch_image, path, "w1280"))
+            self.artwork_timer.start()
+        self.show_detail((item, backdrop), page)
+        matching = self.inventory.matching(item) if page == self.movie_page else []
         if matching and token:
             entry = matching[0]
             key = entry.kind, normalize(entry.title), entry.year
@@ -1975,34 +2068,33 @@ class Window(QWidget):
                     except (ServiceError, OSError, KeyError, TypeError, ValueError):
                         pass
                 return load_local_metadata(
-                    key, folders, Catalog(token, self.stop_event), entry.title, self.stop_event, selected=item,
+                    key, folders, Catalog(token, self.stop_event), entry.title, self.stop_event,
+                    selected=item, details=item,
                 )
 
-            def show_selected(record):
-                self.register_local_metadata(key, record)
-                data, path = record
-                self.show_detail((data["item"], read_local_image(path, "backdrop")), page)
-
-            self.run("Cargando ficha de TMDB…", load_selected, show_selected, page_loading=True)
-            return
-
-        def load():
-            details = fetch_details(Catalog(token, self.stop_event), item)
-            return details, fetch_image(details.get("backdrop_path"), "w1280")
-
-        self.run("Cargando ficha de TMDB…", load, lambda result: self.show_detail(result, page), page_loading=True)
+            self.local_metadata_jobs[key] = self.metadata_executor.submit(load_selected)
+            self.library_timer.start()
 
     def show_detail(self, result, page):
         item, backdrop = result
         self.detail_item = item
         page.show_media(item)
+        if page == self.movie_page:
+            movie_id = item["id"]
+            token = self.preferences.catalog_token
+            if token and movie_id not in self.movie_franchises and movie_id not in self.movie_franchise_jobs:
+                self.movie_franchise_jobs[movie_id] = self.discover_executor.submit(
+                    load_franchise, Catalog(token, self.stop_event), item,
+                )
+                self.library_timer.start()
+            self.show_movie_franchise(movie_id)
         if page == self.series_page:
             page.show_seasons(item.get("seasons", []))
             series_id = item["id"]
             token = self.preferences.catalog_token
             if token and series_id not in self.series_collections and series_id not in self.series_collection_jobs:
-                self.series_collection_jobs[series_id] = self.metadata_executor.submit(
-                    load_series_collection, Catalog(token, self.stop_event), item,
+                self.series_collection_jobs[series_id] = self.discover_executor.submit(
+                    load_franchise, Catalog(token, self.stop_event), item,
                 )
                 self.library_timer.start()
         self.mark_detail_availability(item)
@@ -2041,12 +2133,34 @@ class Window(QWidget):
             self.series_page.show_episodes(season, record[0]["seasons"][str(season)])
             return
         token = self.preferences.catalog_token
-        self.run(
-            "Cargando episodios…",
-            lambda: Catalog(token, self.stop_event).get(f"tv/{series_id}/season/{season}")["episodes"],
-            lambda episodes: self.series_page.show_episodes(season, episodes),
-            status=self.series_page.episode_status,
-        )
+        self.series_page.episode_status.setText("Cargando episodios…")
+        key = series_id, season
+        if key not in self.episode_jobs:
+            self.episode_jobs[key] = self.discover_executor.submit(
+                lambda: Catalog(token, self.stop_event).get(f"tv/{series_id}/season/{season}")["episodes"],
+            )
+            self.library_timer.start()
+
+    def update_episode_jobs(self):
+        for key, job in tuple(self.episode_jobs.items()):
+            if not job.done():
+                continue
+            del self.episode_jobs[key]
+            series_id, season = key
+            if (self.pages.currentWidget() != self.series_page or not self.detail_item
+                    or self.detail_item.get("id") != series_id):
+                continue
+            selected = season == self.series_page.selected_season
+            try:
+                episodes = job.result()
+            except (ServiceError, OSError, KeyError, TypeError, ValueError) as error:
+                if selected:
+                    self.series_page.episode_status.setText(str(error) if isinstance(error, ServiceError)
+                                                           else "No se pudieron cargar los episodios.")
+                continue
+            if selected:
+                self.series_page.episode_status.clear()
+            self.series_page.show_episodes(season, episodes)
 
     def find_download(self, episode=None):
         item = self.detail_item
@@ -2235,5 +2349,5 @@ if __name__ == "__main__":
     application.setApplicationVersion(VERSION)
     window = Window()
     signal.signal(signal.SIGINT, lambda _signal, _frame: QTimer.singleShot(0, window.close))
-    window.show()
+    window.showMaximized()
     sys.exit(application.exec())

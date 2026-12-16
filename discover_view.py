@@ -74,8 +74,13 @@ class DiscoverFilters(QScrollArea):
         ):
             field.clear()
             field.addItem(label, "")
-            for row in sorted(rows, key=lambda row: row.get("native_name") or row["english_name"]):
-                field.addItem(row.get("native_name") or row["english_name"], row[code])
+            names = [
+                ("Cingalés" if code == "iso_639_1" and row[code] == "si"
+                 else row.get("native_name") or row["english_name"], row[code])
+                for row in rows
+            ]
+            for name, value in sorted(names):
+                field.addItem(name, value)
             field.setCurrentIndex(max(0, field.findData(values.get(key, ""))))
         self.year.setValue(int(values.get("year", 999)))
         self.rating.setValue(float(values.get("rating", 0)))
@@ -163,9 +168,10 @@ class DiscoverView(QObject):
     def update_visibility(self, *_):
         active = self.active()
         self.panel.hide()
-        collection = self.window.pages.currentWidget() == self.window.collection_page
+        context = self.window.collection_context
+        collection = context is not None and self.window.pages.currentWidget() == self.window.collection_page
         self.selector.setVisible(active or collection)
-        selected = self.window.collection_context["kind"] if collection else self.media
+        selected = context.get("visible_kind", context["kind"]) if collection else self.media
         self.content_buttons[selected].setChecked(True)
         self.button.setVisible(active or self.in_library())
         if not active:
@@ -185,8 +191,12 @@ class DiscoverView(QObject):
 
     def change_kind(self, kind):
         if self.window.pages.currentWidget() == self.window.collection_page:
-            if kind != self.window.collection_context["kind"]:
-                self.window.leave_collection(kind)
+            context = self.window.collection_context
+            if context is not None and kind != context.get("visible_kind", context["kind"]):
+                if any(part.get("media_type") == kind for part in context["data"].get("parts", [])):
+                    self.window.display_collection({**context, "visible_kind": kind})
+                else:
+                    self.window.leave_collection(kind)
             return
         if kind != self.media:
             self.media = kind
