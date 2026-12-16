@@ -1959,6 +1959,32 @@ class Window(QWidget):
             self.show_detail((data["item"], read_local_image(path, "backdrop")), page)
             return
         token = self.preferences.catalog_token
+        matching = self.inventory.matching(item) if movie else []
+        if matching and token:
+            entry = matching[0]
+            key = entry.kind, normalize(entry.title), entry.year
+            folders = sorted({match.path.parent for match in matching
+                              if (normalize(match.title), match.year) == key[1:]})
+            previous = self.local_metadata_jobs.get(key)
+
+            def load_selected():
+                if previous:
+                    # Espera a que termine el guardado previo para que prevalezca la ficha seleccionada.
+                    try:
+                        previous.result()
+                    except (ServiceError, OSError, KeyError, TypeError, ValueError):
+                        pass
+                return load_local_metadata(
+                    key, folders, Catalog(token, self.stop_event), entry.title, self.stop_event, selected=item,
+                )
+
+            def show_selected(record):
+                self.register_local_metadata(key, record)
+                data, path = record
+                self.show_detail((data["item"], read_local_image(path, "backdrop")), page)
+
+            self.run("Cargando ficha de TMDB…", load_selected, show_selected, page_loading=True)
+            return
 
         def load():
             details = fetch_details(Catalog(token, self.stop_event), item)

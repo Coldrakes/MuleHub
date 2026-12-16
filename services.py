@@ -93,11 +93,36 @@ class Catalog:
         return self.media("search/multi", query=query)
 
     def find_exact(self, kind, name, release_year):
+        if kind == "movie" and release_year:
+            return self.find_library_movie(name, release_year)
         matches = {}
         for item in self.search(name):
             if (item["media_type"] == kind and normalize(name) in titles(item)
                     and (not release_year or year(item) == release_year)):
                 matches[item["id"]] = item
+        return next(iter(matches.values())) if len(matches) == 1 else None
+
+    def find_library_movie(self, name, release_year):
+        normalized = normalize(name)
+        if not normalized:
+            return None
+        matches = {}
+        page = 1
+        while True:
+            response = self.get("search/movie", query=name, primary_release_year=release_year, page=page)
+            for item in response["results"]:
+                if year(item) != release_year:
+                    continue
+                candidate = {**item, "media_type": "movie"}
+                if normalized in titles(candidate):
+                    matches[item["id"]] = candidate
+                    continue
+                for label in (item.get("title"), item.get("original_title")):
+                    if label and normalized in {normalize(part) for part in re.split(r"\s*[:：]\s*|\s+[-–—]\s+", label)}:
+                        matches[item["id"]] = {**candidate, "library_title": name}
+            if page >= response.get("total_pages", 1) or len(matches) > 1:
+                break
+            page += 1
         return next(iter(matches.values())) if len(matches) == 1 else None
 
     def shelves(self, kind):
@@ -144,7 +169,7 @@ def year(item):
 
 def titles(item):
     original = item.get("original_title") or item.get("original_name")
-    return list(dict.fromkeys(normalize(name) for name in (title(item), original) if name))
+    return list(dict.fromkeys(normalize(name) for name in (title(item), original, item.get("library_title")) if name))
 
 
 EPISODE_MARKER = re.compile(

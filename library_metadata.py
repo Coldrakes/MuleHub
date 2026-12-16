@@ -27,7 +27,7 @@ def fetch_image(path, size):
     return b""
 
 
-def load_local_metadata(key, folders, catalog, name, stop_event):
+def load_local_metadata(key, folders, catalog, name, stop_event, *, selected=None):
     kind, _, release_year = key
     digest = sha256(json.dumps(key, ensure_ascii=False).encode("utf-8")).hexdigest()[:20]
     paths = [folder / ".mulehub" / f"{digest}.json" for folder in folders]
@@ -35,13 +35,14 @@ def load_local_metadata(key, folders, catalog, name, stop_event):
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
             if (data["version"] == 1 and data["item"]["media_type"] == kind and data["item"]["id"]
+                    and (selected is None or data["item"]["id"] == selected["id"])
                     and isinstance(data["seasons"], dict)):
                 return data, path
         except (OSError, KeyError, TypeError, ValueError):
             continue
     if catalog is None:
         return None
-    item = catalog.find_exact(kind, name, release_year)
+    item = selected or catalog.find_exact(kind, name, release_year)
     if not item:
         return None
     item = fetch_details(catalog, item)
