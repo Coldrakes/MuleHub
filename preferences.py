@@ -149,6 +149,7 @@ class OptionsPage(QWidget):
         layout.addRow("", open_web)
         for name, field in (("Carpeta de películas", self.movies_directory), ("Carpeta de series", self.series_directory)):
             field.setPlaceholderText(preferences.library_directory or name)
+            field.setToolTip(r"Puedes escribir una ruta de red completa, por ejemplo \\servidor\biblioteca.")
             row = QHBoxLayout()
             row.addWidget(field, 1)
             browse = QPushButton("Examinar…")
@@ -195,18 +196,10 @@ class OptionsPage(QWidget):
         self.message.clear()
 
     def choose_directory(self, field, label):
-        home = Path(QDir.homePath())
-        initial = Path(field.text().strip())
-        # Abrir el diálogo en una unidad local aunque la ruta guardada requiera autenticación SMB.
-        if initial.drive.casefold() != home.drive.casefold() or not initial.is_absolute():
-            initial = home
-        else:
-            try:
-                if not initial.is_dir():
-                    initial = home
-            except OSError:
-                initial = home
-        directory = QFileDialog.getExistingDirectory(self, f"Elegir {label.lower()}", str(initial))
+        entered = field.text().strip()
+        # Windows resuelve las rutas UNC y las unidades asignadas desde el selector nativo.
+        initial = QDir.toNativeSeparators(entered) if Path(entered).is_absolute() else QDir.homePath()
+        directory = QFileDialog.getExistingDirectory(self, f"Elegir {label.lower()}", initial)
         if directory:
             field.setText(QDir.toNativeSeparators(directory))
 
