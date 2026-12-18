@@ -40,6 +40,14 @@ class TrailerPlayer(PlayerOverlay):
         self.panel_layout.addWidget(self.status)
 
         self.player.loadFinished.connect(self.on_load_finished)
+        self.player.titleChanged.connect(self.update_playback_power)
+        self.player.renderProcessTerminated.connect(lambda *_args: self.set_video_playing(False))
+
+    def update_playback_power(self, title):
+        if title == "MuleHub:playing":
+            self.set_video_playing(True)
+        elif title == "MuleHub:idle":
+            self.set_video_playing(False)
 
     def closeEvent(self, event):
         self.player.stop()
@@ -65,15 +73,36 @@ iframe {{ display: block; width: 100%; height: 100%; border: 0; }}
 </style>
 </head>
 <body>
-<iframe title="Reproductor de YouTube"
+<iframe id="trailer" title="Reproductor de YouTube"
         allow="autoplay"
         referrerpolicy="strict-origin-when-cross-origin"
-        src="https://www.youtube.com/embed/{video_id}?autoplay=1&amp;fs=0&amp;origin={PLAYER_ORIGIN}"></iframe>
+        src="https://www.youtube.com/embed/{video_id}?autoplay=1&amp;enablejsapi=1&amp;fs=0&amp;origin={PLAYER_ORIGIN}"></iframe>
+<script>
+function onYouTubeIframeAPIReady() {{
+    new YT.Player("trailer", {{
+        events: {{
+            onReady: (event) => updatePlayback(event.target.getPlayerState()),
+            onStateChange: (event) => updatePlayback(event.data),
+            onError: () => {{ document.title = "MuleHub:idle"; }}
+        }}
+    }});
+}}
+function updatePlayback(state) {{
+    if (state === YT.PlayerState.PLAYING) {{
+        document.title = "MuleHub:playing";
+    }} else if (state !== YT.PlayerState.BUFFERING) {{
+        document.title = "MuleHub:idle";
+    }}
+}}
+</script>
+<script async src="https://www.youtube.com/iframe_api"></script>
 </body>
 </html>""",
             QUrl(f"{PLAYER_ORIGIN}/"),
         )
 
     def on_load_finished(self, ok):
+        if not ok:
+            self.set_video_playing(False)
         self.status.setText("" if ok else "No se pudo cargar el tráiler.")
         self.status.setVisible(not ok)

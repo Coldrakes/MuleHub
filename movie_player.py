@@ -206,6 +206,11 @@ class MoviePlayer(PlayerOverlay):
         self.controls.hide()
         self.header.hide()
 
+    def cursor_over_video(self, position):
+        if self.controls.underMouse() or self.header.underMouse() or QApplication.activePopupWidget():
+            return False
+        return super().cursor_over_video(position)
+
     def seek_relative(self, milliseconds):
         self.media.setPosition(max(0, min(self.media.duration(), self.media.position() + milliseconds)))
 
@@ -260,6 +265,7 @@ class MoviePlayer(PlayerOverlay):
 
     def update_play_button(self, state):
         playing = state == QMediaPlayer.PlaybackState.PlayingState
+        self.set_video_playing(playing)
         name = "Pausar" if playing else "Reproducir"
         self.play_button.setText("Ⅱ" if playing else "▶")
         self.play_button.setAccessibleName(name)
@@ -302,6 +308,7 @@ class MoviePlayer(PlayerOverlay):
         self.position_controls()
 
     def show_error(self, _error, message):
+        self.set_video_playing(False)
         self.status.setText(f"No se pudo reproducir el archivo. {message}")
         self.status.show()
         self.play_button.setEnabled(False)
