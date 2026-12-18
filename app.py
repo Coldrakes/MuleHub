@@ -8,7 +8,7 @@ from html import escape
 from pathlib import Path
 from threading import Event, Thread
 
-from PySide6.QtCore import QDate, QEasingCurve, QPoint, QPropertyAnimation, QRectF, QSize, QStandardPaths, QTimer, Qt, QUrl
+from PySide6.QtCore import QDate, QEasingCurve, QLoggingCategory, QPoint, QPropertyAnimation, QRectF, QSize, QStandardPaths, QTimer, Qt, QUrl
 from PySide6.QtGui import QColor, QDesktopServices, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QBoxLayout, QButtonGroup, QComboBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
@@ -26,6 +26,7 @@ from library import (
 )
 from library_metadata import fetch_details, fetch_image, filter_library_titles, load_local_metadata, read_local_image
 from media_detail import CinemaPage, SeriesPage, image_path, portrait_icon
+from movie_player import MoviePlayer
 from organizer import Organizer
 from preferences import OptionsPage, PreferenceStore
 from requests_view import TransferTable, compact_table, table_item
@@ -521,6 +522,7 @@ class Window(QWidget):
             self.back_to_catalog, self.filter_media_catalog, download=lambda: self.find_download(),
             show_collection=self.open_collection,
         )
+        self.movie_page.watch_button.clicked.connect(self.play_local_movie)
         self.series_page = SeriesPage(
             self.back_to_catalog, self.load_episodes, self.find_download, self.queue_artwork,
             lambda: self.add_automatic_request(scope="series"),
@@ -529,6 +531,7 @@ class Window(QWidget):
             self.open_collection,
         )
         self.series_page.set_automatic(self.preferences.auto_download)
+        self.series_page.episode_play_requested.connect(self.play_local_episode)
         self.pages.addWidget(self.movie_page)
         self.pages.addWidget(self.series_page)
         self.collection_context = None
@@ -927,6 +930,38 @@ class Window(QWidget):
                 key: available_resolutions(entries) for key, entries in episodes.items()
             })
             self.series_page.set_season_availability(self.coverage.get(item.get("id")) or ())
+
+    def play_local_movie(self):
+        item = self.detail_item
+        if self.pages.currentWidget() != self.movie_page or not item or item["media_type"] != "movie":
+            return
+        entries = self.inventory.matching(item)
+        if not entries:
+            self.movie_page.set_movie_available(False)
+            self.status.setText("La película ya no figura en la biblioteca local.")
+            return
+        self.play_library_video(title(item), entries)
+
+    def play_local_episode(self, season, episode, name):
+        item = self.detail_item
+        if self.pages.currentWidget() != self.series_page or not item or item["media_type"] != "tv":
+            return
+        entries = [entry for entry in self.inventory.matching(item)
+                   if (entry.season, entry.episode) == (season, episode)]
+        if not entries:
+            self.status.setText("El capítulo ya no figura en la biblioteca local.")
+            return
+        self.play_library_video(f"{title(item)} · T{season} E{episode} · {name}", entries)
+
+    def play_library_video(self, video_title, entries):
+        preferred = self.preferences.resolution
+        resolutions = available_resolutions(entries).split(" · ")
+        ordered = [preferred, *(resolution for resolution in resolutions if resolution != preferred)]
+        entries.sort(key=lambda entry: (ordered.index(entry.resolution) if entry.resolution in ordered else len(ordered),
+                                        str(entry.path).casefold()))
+        player = MoviePlayer(self, video_title, entries)
+        player.show()
+        player.raise_()
 
     def show_queue(self):
         self.kind = ""
@@ -2345,6 +2380,10 @@ class Window(QWidget):
 
 
 if __name__ == "__main__":
+    QLoggingCategory.setFilterRules(
+        "qt.multimedia.ffmpeg.info=false\n"
+        "qt.multimedia.ffmpeg.mediadataholder.info=false"
+    )
     application = QApplication(sys.argv)
     application.setApplicationVersion(VERSION)
     window = Window()

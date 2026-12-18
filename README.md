@@ -95,6 +95,10 @@ Los fallos de acceso y traslado se registran en `%LOCALAPPDATA%\MuleHub\mulehub.
 
 La ficha de película reúne la imagen panorámica, el póster, el resumen, el reparto y las recomendaciones, según los datos disponibles en TMDB. Desde la cabecera puedes buscar el archivo en aMule. En las fichas de películas y series, **Ver tráiler** abre el reproductor de YouTube dentro de MuleHub y empieza a reproducir el vídeo. Haz clic fuera del panel o pulsa **Esc** para cerrarlo.
 
+En una película de la biblioteca, **Ver película** abre el archivo en el panel de reproducción integrado de MuleHub. Mueve el ratón sobre el vídeo para mostrar la barra de progreso, la pausa, el volumen y los selectores de audio y subtítulos. La barra se oculta tras unos segundos de inactividad mientras el vídeo se reproduce. Si hay varias copias, el reproductor ofrece un selector y empieza por la resolución preferida, si está disponible. Haz clic fuera del panel o pulsa **Esc** para cerrarlo.
+
+En las fichas de series, **Reproducir capítulo** abre en el mismo reproductor el episodio que tengas en la biblioteca. El botón **Pantalla completa** amplía el vídeo a toda la pantalla. Pulsa **Esc** para volver al panel.
+
 La ficha de serie muestra la panorámica, el póster y el resumen. Abre una temporada para consultar sus episodios, ordenados de más reciente a más antiguo. Cada episodio incluye la fecha, la sinopsis y una imagen cuando TMDB proporciona esos datos. Pulsa **Buscar en aMule** en el episodio que te interese.
 
 El modo `global` usa eD2k y `kad` usa Kad. El modo `all` requiere que el núcleo admita la búsqueda combinada.

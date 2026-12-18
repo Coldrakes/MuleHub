@@ -1,10 +1,11 @@
 import re
 
-from PySide6.QtCore import QEvent, Qt, QUrl
-from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtCore import QUrl
 from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineSettings
 from PySide6.QtWebEngineWidgets import QWebEngineView
-from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QLabel
+
+from player_overlay import PlayerOverlay
 
 
 YOUTUBE_VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}")
@@ -19,57 +20,26 @@ class TrailerPage(QWebEnginePage):
         super().javaScriptConsoleMessage(level, message, line_number, source_id)
 
 
-class TrailerPlayer(QWidget):
+class TrailerPlayer(PlayerOverlay):
     def __init__(self, parent, video_id):
-        super().__init__(parent)
         if not YOUTUBE_VIDEO_ID.fullmatch(video_id):
             raise ValueError("Identificador de vídeo de YouTube inválido.")
 
-        self.setObjectName("trailerOverlay")
+        super().__init__(parent, QWebEngineView())
         self.setAccessibleName("Tráiler de YouTube")
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
-        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.pending_video = video_id
 
-        layout = QVBoxLayout(self)
-        self.panel = QWidget(self)
-        self.panel.setObjectName("trailerPanel")
-        self.panel.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
-        layout.addWidget(self.panel, alignment=Qt.AlignmentFlag.AlignCenter)
-        panel_layout = QVBoxLayout(self.panel)
-        panel_layout.setContentsMargins(8, 8, 8, 8)
-        self.player = QWebEngineView(self.panel)
+        self.player = self.video_view
         self.player.setPage(TrailerPage(self.player))
         self.player.setAccessibleName("Reproductor de YouTube")
         self.player.settings().setAttribute(QWebEngineSettings.WebAttribute.PlaybackRequiresUserGesture, False)
-        panel_layout.addWidget(self.player)
 
         self.status = QLabel("Cargando tráiler…")
         self.status.setObjectName("muted")
         self.status.setWordWrap(True)
-        panel_layout.addWidget(self.status)
+        self.panel_layout.addWidget(self.status)
 
         self.player.loadFinished.connect(self.on_load_finished)
-        escape = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
-        escape.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-        escape.activated.connect(self.close)
-        parent.installEventFilter(self)
-        self.setGeometry(parent.rect())
-
-    def eventFilter(self, watched, event):
-        if watched == self.parentWidget() and event.type() == QEvent.Type.Resize:
-            self.setGeometry(watched.rect())
-        return super().eventFilter(watched, event)
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        width = min(1120, self.width() - 48, max(360, (self.height() - 84) * 16 // 9))
-        self.player.setFixedSize(max(200, width), max(200, width * 9 // 16))
-
-    def mousePressEvent(self, event):
-        if not self.panel.geometry().contains(event.position().toPoint()):
-            self.close()
-        event.accept()
 
     def closeEvent(self, event):
         self.player.stop()

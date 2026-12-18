@@ -5,8 +5,24 @@ QWidget {
     font-size: 16px;
 }
 QWidget#sidebar { background: #192231; border-right: 1px solid #293749; }
-QWidget#trailerOverlay { background: rgba(5, 8, 14, 215); }
-QWidget#trailerPanel { background: #10141e; border: 1px solid #37445d; border-radius: 12px; }
+QWidget#playerOverlay { background: rgba(5, 8, 14, 215); }
+QWidget#playerPanel { background: #10141e; border: 1px solid #37445d; border-radius: 12px; }
+QWidget#movieHeader { background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 rgba(8, 13, 22, 240), stop:1 rgba(8, 13, 22, 155)); }
+QWidget#movieControls { background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 rgba(8, 13, 22, 155), stop:1 rgba(8, 13, 22, 240)); }
+QWidget#movieControls QLabel, QWidget#movieHeader QLabel { background: transparent; font-size: 13px; }
+QWidget#movieHeader QLabel#playingTitle { font-size: 20px; font-weight: 700; }
+QWidget#movieControls QPushButton, QWidget#movieHeader QPushButton, QWidget#movieHeader QComboBox { padding: 4px 8px; font-size: 13px; }
+QWidget#movieControls QPushButton#moviePlay {
+    background: #8cf0cd; color: #10251e; border: 0; border-radius: 22px;
+    min-width: 44px; min-height: 44px; padding: 0; font-size: 18px; font-weight: 700;
+}
+QWidget#movieControls QPushButton#moviePlay:hover { background: #b0f8e0; }
+QWidget#movieControls QPushButton#moviePlay:disabled { background: #37445d; color: #a7b3c9; }
+QWidget#movieHeader QSlider { background: transparent; }
+QWidget#movieControls QSlider { background: transparent; }
+QWidget#movieControls QSlider::groove:horizontal { height: 4px; background: #536078; border-radius: 2px; }
+QWidget#movieControls QSlider::sub-page:horizontal { background: #8cf0cd; border-radius: 2px; }
+QWidget#movieControls QSlider::handle:horizontal { width: 10px; margin: -3px 0; background: #eef2fb; border-radius: 5px; }
 QLabel#brand { font-size: 25px; font-weight: 750; color: #8cf0cd; background: transparent; padding-left: 4px; }
 QLabel#avatar { background: #233242; border: 1px solid #3a5261; border-radius: 19px; }
 QLabel#sectionTitle { font-size: 26px; font-weight: 700; }

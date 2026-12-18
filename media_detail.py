@@ -1,6 +1,6 @@
 import re
 
-from PySide6.QtCore import QDate, QLocale, QRectF, QSize, Qt
+from PySide6.QtCore import QDate, QLocale, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFontMetrics, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QBoxLayout, QButtonGroup, QFormLayout, QGridLayout, QHBoxLayout, QLabel, QPushButton, QScrollArea,
@@ -306,7 +306,7 @@ class CinemaPage(MediaPage):
         if kind == "movie":
             self.watch_button = QPushButton("Ver película")
             self.watch_button.setObjectName("cinemaWatch")
-            self.watch_button.setToolTip("Reproducción aún no disponible")
+            self.watch_button.setToolTip("Reproducir el vídeo de la biblioteca")
             self.watch_button.hide()
             self.actions.insertWidget(0, self.watch_button)
         self.original = self.text("movieFacts")
@@ -688,7 +688,7 @@ class EpisodeCard(QWidget):
         self.play_button = QPushButton("▶")
         self.play_button.setObjectName("episodePlay")
         self.play_button.setAccessibleName(f"Reproducir: {heading}")
-        self.play_button.setToolTip("Reproducción aún no disponible")
+        self.play_button.setToolTip("Reproducir capítulo")
         self.play_button.hide()
         actions.addWidget(self.play_button)
         actions.addWidget(button)
@@ -723,6 +723,8 @@ class EpisodeCard(QWidget):
 
 
 class SeriesPage(CinemaPage):
+    episode_play_requested = Signal(int, int, str)
+
     def __init__(self, go_back, load_season, download_episode, queue_artwork, request_series, request_season,
                  filter_catalog, show_collection):
         super().__init__(go_back, filter_catalog, kind="tv", show_collection=show_collection)
@@ -901,6 +903,10 @@ class SeriesPage(CinemaPage):
         for episode in sorted(episodes, key=lambda value: value["episode_number"]):
             number = episode["episode_number"]
             card = EpisodeCard(season, episode, lambda _checked=False, target=(season, number): self.download_episode(target))
+            card.play_button.clicked.connect(
+                lambda _checked=False, number=number, name=episode.get("name") or f"Episodio {number}":
+                self.episode_play_requested.emit(season, number, name)
+            )
             card.adapt(self.compact)
             path = image_path(episode.get("still_path"))
             self.episode_cards.append((path, card, (season, number)))
