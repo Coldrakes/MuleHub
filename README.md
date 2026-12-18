@@ -93,7 +93,7 @@ Los vídeos descargados directamente en aMule aparecen como **Completa · Sin as
 
 Los fallos de acceso y traslado se registran en `%LOCALAPPDATA%\MuleHub\mulehub.log`. Si MuleHub no puede escribir en esa carpeta, envía el diagnóstico a la terminal desde la que se inició.
 
-La ficha de película reúne la imagen panorámica, el póster, el resumen, el reparto y las recomendaciones, según los datos disponibles en TMDB. Desde la cabecera puedes buscar el archivo en aMule y abrir el tráiler en el navegador cuando esté disponible.
+La ficha de película reúne la imagen panorámica, el póster, el resumen, el reparto y las recomendaciones, según los datos disponibles en TMDB. Desde la cabecera puedes buscar el archivo en aMule. En las fichas de películas y series, **Ver tráiler** abre el reproductor de YouTube dentro de MuleHub y empieza a reproducir el vídeo. Haz clic fuera del panel o pulsa **Esc** para cerrarlo.
 
 La ficha de serie muestra la panorámica, el póster y el resumen. Abre una temporada para consultar sus episodios, ordenados de más reciente a más antiguo. Cada episodio incluye la fecha, la sinopsis y una imagen cuando TMDB proporciona esos datos. Pulsa **Buscar en aMule** en el episodio que te interese.
 

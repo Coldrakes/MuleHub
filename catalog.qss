@@ -5,6 +5,8 @@ QWidget {
     font-size: 16px;
 }
 QWidget#sidebar { background: #192231; border-right: 1px solid #293749; }
+QWidget#trailerOverlay { background: rgba(5, 8, 14, 215); }
+QWidget#trailerPanel { background: #10141e; border: 1px solid #37445d; border-radius: 12px; }
 QLabel#brand { font-size: 25px; font-weight: 750; color: #8cf0cd; background: transparent; padding-left: 4px; }
 QLabel#avatar { background: #233242; border: 1px solid #3a5261; border-radius: 19px; }
 QLabel#sectionTitle { font-size: 26px; font-weight: 700; }

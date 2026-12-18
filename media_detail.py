@@ -1,13 +1,14 @@
 import re
 
-from PySide6.QtCore import QDate, QLocale, QRectF, QSize, Qt, QUrl
-from PySide6.QtGui import QColor, QDesktopServices, QFontMetrics, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtCore import QDate, QLocale, QRectF, QSize, Qt
+from PySide6.QtGui import QColor, QFontMetrics, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QBoxLayout, QButtonGroup, QFormLayout, QGridLayout, QHBoxLayout, QLabel, QPushButton, QScrollArea,
     QSizePolicy, QVBoxLayout, QWidget,
 )
 
 from services import title, year
+from trailer_player import TrailerPlayer, YOUTUBE_VIDEO_ID
 
 
 def image_path(value):
@@ -269,13 +270,16 @@ class MediaPage(QScrollArea):
         trailers = [
             clip for clip in item.get("videos", {}).get("results", [])
             if clip.get("site") == "YouTube" and clip.get("type") == "Trailer"
-            and re.fullmatch(r"[A-Za-z0-9_-]{11}", clip.get("key") or "")
+            and YOUTUBE_VIDEO_ID.fullmatch(clip.get("key") or "")
         ]
         trailers.sort(key=lambda clip: (clip.get("iso_639_1") == "es", clip.get("official", False)), reverse=True)
         return trailers
 
     def open_video(self, key):
-        QDesktopServices.openUrl(QUrl(f"https://www.youtube.com/watch?v={key}"))
+        if YOUTUBE_VIDEO_ID.fullmatch(key):
+            player = TrailerPlayer(self.window(), key)
+            player.show()
+            player.raise_()
 
     def open_trailer(self):
         if self.trailer_key:
