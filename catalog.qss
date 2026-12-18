@@ -135,7 +135,7 @@ QWidget#cinemaHero QPushButton#cinemaChip:hover, QWidget#cinemaHero QPushButton#
     background: #19335e;
     border-color: #3b82f6;
 }
-QLabel#cinemaTitle { font-size: 43px; font-weight: 750; }
+QLabel#cinemaTitle { font-weight: 750; }
 QWidget#cinemaHero QLabel#moviePoster {
     background: #191f2b;
     border: 1px solid #495568;

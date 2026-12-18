@@ -1,7 +1,7 @@
 import re
 
 from PySide6.QtCore import QDate, QLocale, QRectF, QSize, Qt, QUrl
-from PySide6.QtGui import QColor, QDesktopServices, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtGui import QColor, QDesktopServices, QFontMetrics, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QBoxLayout, QButtonGroup, QFormLayout, QGridLayout, QHBoxLayout, QLabel, QPushButton, QScrollArea,
     QSizePolicy, QVBoxLayout, QWidget,
@@ -283,6 +283,9 @@ class MediaPage(QScrollArea):
 
 
 class CinemaPage(MediaPage):
+    title_size = 43
+    minimum_title_size = 24
+
     def __init__(self, go_back, filter_catalog, *, kind="movie", download=None, show_collection=None):
         super().__init__(go_back, download)
         self.kind = kind
@@ -290,6 +293,7 @@ class CinemaPage(MediaPage):
         self.hero.cinematic = True
         self.hero.setObjectName("cinemaHero")
         self.heading.setObjectName("cinemaTitle")
+        self.heading.setStyleSheet(f"font-size: {self.title_size}px;")
         self.filter_catalog = filter_catalog
         self.trailer_button.setObjectName("discoverAction")
         self.download_button.setObjectName("cinemaDownload")
@@ -437,12 +441,32 @@ class CinemaPage(MediaPage):
         super().adapt(compact)
         if not compact:
             self.poster.setFixedSize(248, 372)
+        self.fit_title()
         self.layout_information()
         self.layout_actions()
         self.layout_chips()
 
     def fit_title(self):
-        self.heading.updateGeometry()
+        text = self.heading.text()
+        if not text:
+            return
+        margins = self.hero_layout.contentsMargins()
+        content_margins = self.widget().layout().contentsMargins()
+        width = (self.viewport().width() - margins.left() - margins.right()
+                 - content_margins.left() - content_margins.right())
+        if not self.compact:
+            width -= self.poster.width() + self.hero_layout.spacing()
+        width = max(1, width)
+        font = self.heading.font()
+        size = self.title_size
+        font.setPixelSize(size)
+        while size > self.minimum_title_size and QFontMetrics(font).horizontalAdvance(text) > width:
+            size -= 1
+            font.setPixelSize(size)
+        style = f"font-size: {size}px;"
+        if self.heading.styleSheet() != style:
+            self.heading.setStyleSheet(style)
+        self.heading.setMinimumHeight(max(0, self.heading.heightForWidth(width)))
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
