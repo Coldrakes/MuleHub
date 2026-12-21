@@ -89,13 +89,15 @@ class DiscoverCatalog(Catalog):
             return result
         year_param = "year" if kind == "movie" else "first_air_date_year"
         result = self.get(f"search/{kind}", query=text, page=page, **({year_param: year} if year else {}))
+        cast_ids = self.actor_movies(actor) if actor else None
         genres = {int(value) for value in genre.split("|") if value}
         items = []
         for item in result["results"]:
             if (item.get("vote_average", 0) < minimum
                     or (language and item.get("original_language") != language)
                     or (genres and not genres.intersection(item.get("genre_ids", [])))
-                    or (directed is not None and item["id"] not in directed)):
+                    or (directed is not None and item["id"] not in directed)
+                    or (cast_ids is not None and item["id"] not in cast_ids)):
                 continue
             if country:
                 origins = item.get("origin_country")
@@ -104,15 +106,16 @@ class DiscoverCatalog(Catalog):
                     origins = [entry["iso_3166_1"] for entry in details.get("production_countries", [])]
                 if country not in origins:
                     continue
-            if actor:
-                details = self.details(kind, item["id"])
-                if not any(str(person["id"]) == actor for person in details.get("credits", {}).get("cast", [])):
-                    continue
             items.append(item)
         sort_key = {"rating": "vote_average", "date": date_key, "title": title_key, "popularity": "popularity"}[order]
         result["results"] = sorted(items, key=lambda item: item.get(sort_key) or ("" if order in {"date", "title"} else 0),
                                    reverse=order != "title")
         return result
+
+    @lru_cache(maxsize=32)
+    def actor_movies(self, person):
+        credits = self.get(f"person/{person}/movie_credits")
+        return {movie["id"] for movie in credits.get("cast", [])}
 
     @lru_cache(maxsize=32)
     def directed_movies(self, person):

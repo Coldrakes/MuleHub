@@ -182,15 +182,12 @@ EPISODE_MARKER = re.compile(
 def episode_queries(variant, episode):
     season, number = episode
     canonical = f"s{season:02}e{number:02}"
-    if len(variant.split()) > 4:
-        # Con títulos largos, la expansión de alias del episodio agota el límite de aMule.
-        return f"{variant} {canonical}", f"{variant} {season}x{number:02}", variant
     markers = dict.fromkeys((
-        canonical, f"s{season}e{number}",
-        f"{season}x{number:02}", f"{season}x{number}",
+        f"s{season}e{number}", f"{season}x{number}",
         f"t{season:02}e{number:02}", f"t{season:02}c{number:02}",
     ))
-    return f"{variant} AND ({' OR '.join(markers)})", f"{variant} {season}x{number:02}", variant
+    aliases = f"{variant} AND ({' OR '.join(markers)})" if len(variant.split()) <= 4 else variant
+    return f"{variant} {canonical}", f"{variant} {season}x{number:02}", aliases, variant
 
 
 def matches_episode(suffix, episode):
@@ -314,6 +311,7 @@ def validate_mule_url(url):
 class Mule:
     blocked_sources = {}
     blocked_lock = Lock()
+    search_lock = Lock()
 
     def __init__(self, url, password, stop_event=None):
         self.stop_event = stop_event
@@ -386,6 +384,15 @@ class Mule:
         return [row for row in rows if row["hash"].lower() not in blocked]
 
     def search(self, query, network):
+        # El núcleo admite una sola búsqueda eD2k activa, incluida la parte eD2k de «all».
+        while not self.search_lock.acquire(timeout=0.25):
+            check_cancelled(self.stop_event)
+        try:
+            return self.collect_search_results(query, network)
+        finally:
+            self.search_lock.release()
+
+    def collect_search_results(self, query, network):
         try:
             started = self.call("search", {"query": query, "type": network, "file_type": "video"})
         except ServiceError as error:
@@ -435,43 +442,62 @@ class Mule:
                    exclude=(), require_language=False, allow_redownload=False):
         variants = titles(item)
         if episode is None:
-            queries = [(f"{variant} {year(item)}".strip(), variant) for variant in variants]
+            names = (title(item), *variants[1:])
+            batches = (names, tuple(f"{name} {year(item)}".strip() for name in names))
         else:
-            queries = [episode_queries(variant, episode) for variant in variants]
+            batches = tuple(zip(*(episode_queries(variant, episode) for variant in variants)))
         rows = []
         ranked = []
         searched = set()
-        for batch_index, batch in enumerate(zip(*queries)):
-            for variant, query in zip(variants, batch):
-                if query in searched:
-                    continue
-                searched.add(query)
-                try:
-                    rows.extend(self.search(query, network))
-                except ServiceError as error:
-                    if error.reason != "complex_search":
-                        raise
-                    # aMule limita el número de términos de una expresión.
-                    words = list(dict.fromkeys(variant.split()))[:8]
-                    simpler = " ".join(words)
-                    if episode is not None and batch_index == 0:
-                        simpler += f" s{episode[0]:02}e{episode[1]:02}"
-                    elif episode is not None and batch_index == 1:
-                        simpler += f" {episode[0]}x{episode[1]:02}"
-                    elif episode is None and batch_index == 0 and year(item):
-                        simpler += f" {year(item)}"
-                    if simpler != query and simpler in searched:
-                        continue
-                    searched.add(simpler)
-                    rows.extend(self.search(simpler, network))
-            eligible = [row for row in rows if row["hash"].lower() not in exclude]
-            ranked = ranked_results(
-                self.exclude_blocked_sources(eligible), item, episode, language, resolution,
-                require_language=require_language, allow_redownload=allow_redownload,
-            )
-            if ranked and ranked[0]["sources"]["complete"] > 0:
-                break
+        networks = (network, "all", "kad") if network == "global" else (network,)
+        for search_network in networks:
+            try:
+                for batch in batches:
+                    for query in batch:
+                        key = search_network, query.casefold()
+                        if key in searched:
+                            continue
+                        searched.add(key)
+                        rows.extend(self.search_media_query(query, search_network, episode))
+                    eligible = [row for row in rows if row["hash"].lower() not in exclude]
+                    ranked = ranked_results(
+                        self.exclude_blocked_sources(eligible), item, episode, language, resolution,
+                        require_language=require_language, allow_redownload=allow_redownload,
+                    )
+                    if ranked and ranked[0]["sources"]["complete"] > 0:
+                        return ranked
+                if search_network == "all":
+                    break
+            except ServiceError as error:
+                if search_network == network or (error.status != 400 and error.reason != "network_disconnected"):
+                    raise
         return ranked
+
+    def search_media_query(self, query, network, episode):
+        try:
+            return self.search(query, network)
+        except ServiceError as error:
+            if error.reason != "complex_search":
+                raise
+        if " AND (" in query:
+            # Las consultas simples de este episodio se prueban en sus propios pasos.
+            return []
+        words = query.split()
+        marker = words[-1] if episode and EPISODE_MARKER.fullmatch(words[-1]) else ""
+        if marker:
+            words.pop()
+        shortened = list(dict.fromkeys(words))[:6]
+        if marker:
+            shortened.append(marker)
+        simpler = " ".join(shortened)
+        if simpler == query:
+            return []
+        try:
+            return self.search(simpler, network)
+        except ServiceError as error:
+            if error.reason != "complex_search":
+                raise
+            return []
 
     def download(self, file_hash, ecid=None):
         if not re.fullmatch(r"[a-fA-F0-9]{32}", file_hash):

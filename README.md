@@ -76,6 +76,8 @@ MuleHub guarda el índice en `library-index.json` dentro de su carpeta de datos 
 
 Para los títulos de la biblioteca que se identifican en TMDB, MuleHub guarda la ficha, los episodios disponibles en TMDB, la carátula y el fondo en una subcarpeta `.mulehub` junto a los archivos. Tras la primera consulta, esos datos se pueden leer sin conexión. Si la carpeta es de solo lectura, los metadatos obtenidos se pueden usar durante la sesión, pero no se pueden guardar allí.
 
+Al incorporar una descarga solicitada o asignada manualmente, MuleHub usa el identificador de TMDB asociado a esa solicitud para guardar los metadatos tras el traslado.
+
 ## Organización para Plex
 
 Cuando envías una película o un episodio desde MuleHub al aMule de este equipo, la aplicación recuerda la selección entre sesiones. Mientras MuleHub está abierto, consulta aMule y mueve los archivos que confirma como finalizados al destino correspondiente. El año se incluye cuando TMDB lo proporciona:
@@ -102,6 +104,7 @@ En las fichas de series, **Reproducir capítulo** abre en el mismo reproductor e
 La ficha de serie muestra la panorámica, el póster y el resumen. Abre una temporada para consultar sus episodios, ordenados de más reciente a más antiguo. Cada episodio incluye la fecha, la sinopsis y una imagen cuando TMDB proporciona esos datos. Pulsa **Buscar en aMule** en el episodio que te interese.
 
 El modo `global` usa eD2k y `kad` usa Kad. El modo `all` requiere que el núcleo admita la búsqueda combinada.
+MuleHub prueba los títulos traducido y original. Para películas, busca primero por título y después añade el año si hace falta. Para episodios, busca por formatos como `S02E04` y `2x04` y amplía la consulta sin perder la comprobación del episodio exacto. Si en `global` no encuentra una alternativa adecuada con fuentes completas, prueba el modo combinado. Si el núcleo rechaza ese modo, intenta Kad por separado. Los filtros de selección se aplican a todos los resultados.
 
 MuleHub busca usando los títulos traducido y original cuando se distinguen. Para una película con año conocido, comprueba el año en los nombres de archivo aunque amplíe la consulta al título. Para una serie, busca primero por título y episodio. Si hace falta, prueba la grafía `1x02` por separado y después amplía la consulta al título. Reconoce formatos como `T01C02` y `Temporada 1 Episodio 2`, incluso si hay un año o una etiqueta de idioma entre el título y el episodio. También comprueba los nombres alternativos agrupados por aMule.
 

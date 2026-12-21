@@ -32,6 +32,7 @@ class LibraryEntry:
     season: int | None = None
     episode: int | None = None
     resolution: str = ""
+    tmdb_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -52,8 +53,8 @@ def load_library_index(path, locations):
         entry = LibraryEntry(**{**row, "path": Path(row["path"])})
         if not all(isinstance(value, str) for value in (entry.kind, entry.title, entry.year, entry.resolution)):
             raise ValueError("Entrada inválida en el índice de la biblioteca.")
-        if any(value is not None and type(value) is not int for value in (entry.season, entry.episode)):
-            raise ValueError("Episodio inválido en el índice de la biblioteca.")
+        if any(value is not None and type(value) is not int for value in (entry.season, entry.episode, entry.tmdb_id)):
+            raise ValueError("Identificador inválido en el índice de la biblioteca.")
         entries.append(entry)
     if type(data["unreadable"]) is not int or data["unreadable"] < 0:
         raise ValueError("Recuento inválido en el índice de la biblioteca.")
@@ -82,16 +83,23 @@ def save_library_index(path, locations, scan):
 class LibraryInventory:
     def __init__(self, entries=()):
         self.by_title = {}
+        self.by_id = {}
         for entry in entries:
             self.by_title.setdefault((entry.kind, normalize(entry.title)), []).append(entry)
+            if entry.tmdb_id is not None:
+                self.by_id.setdefault((entry.kind, entry.tmdb_id), []).append(entry)
 
     def matching(self, item):
         release_year = year(item)
-        return [
+        kind = item["media_type"]
+        identifier = item.get("id")
+        exact = self.by_id.get((kind, identifier), ())
+        return [*exact, *(
             entry for name in titles(item)
-            for entry in self.by_title.get((item["media_type"], name), ())
+            for entry in self.by_title.get((kind, name), ())
+            if (identifier is None or entry.tmdb_id is None)
             if not (entry.year and release_year and entry.year != release_year)
-        ]
+        )]
 
 
 def series_status(entries, expected):

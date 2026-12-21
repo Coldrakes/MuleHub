@@ -6,13 +6,14 @@ import sqlite3
 import stat
 import time
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from queue import SimpleQueue
 from tempfile import NamedTemporaryFile
 from urllib.parse import urlsplit
 
 from diagnostics import describe_error, record_error
-from library import LibraryEntry
+from library import LibraryEntry, LibraryScan, scan_libraries
 from services import Mule, OperationCancelled, ServiceError, VIDEO_EXTENSIONS, check_cancelled, title, video_resolution, year
 
 
@@ -108,10 +109,32 @@ class Organizer:
                 server TEXT NOT NULL, hash TEXT NOT NULL, kind TEXT NOT NULL,
                 title TEXT NOT NULL, year TEXT NOT NULL, season INTEGER, episode INTEGER,
                 accepted INTEGER NOT NULL DEFAULT 0, moved TEXT NOT NULL DEFAULT '',
-                problem TEXT NOT NULL DEFAULT '', PRIMARY KEY (server, hash)
+                problem TEXT NOT NULL DEFAULT '', tmdb_id INTEGER, PRIMARY KEY (server, hash)
             )
         """)
+        if "tmdb_id" not in {column["name"] for column in connection.execute("PRAGMA table_info(transfers)")}:
+            with connection:
+                connection.execute("BEGIN IMMEDIATE")
+                if "tmdb_id" not in {column["name"] for column in connection.execute("PRAGMA table_info(transfers)")}:
+                    connection.execute("ALTER TABLE transfers ADD COLUMN tmdb_id INTEGER")
         return connection
+
+    def scan_library(self, locations):
+        scan = scan_libraries(locations, self.stop_event)
+        if not self.database.is_file():
+            return scan
+        with closing(self.connect()) as connection:
+            identifiers = {
+                (Path(row["moved"]), row["kind"]): row["tmdb_id"]
+                for row in connection.execute(
+                    "SELECT moved, kind, tmdb_id FROM transfers WHERE moved<>'' AND tmdb_id IS NOT NULL ORDER BY rowid"
+                )
+            }
+        return LibraryScan([
+            replace(entry, tmdb_id=identifiers[entry.path, entry.kind])
+            if (entry.path, entry.kind) in identifiers else entry
+            for entry in scan.entries
+        ], scan.unreadable)
 
     def enqueue(self, mule, row, item, episode):
         server = mule.base
@@ -121,9 +144,12 @@ class Organizer:
             return
         with closing(self.connect()) as connection, connection:
             connection.execute(
-                """INSERT OR IGNORE INTO transfers (server, hash, kind, title, year, season, episode)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                (server, file_hash, item["media_type"], title(item), year(item), *(episode or (None, None))),
+                """INSERT INTO transfers (server, hash, kind, title, year, season, episode, tmdb_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(server, hash) DO UPDATE SET kind=excluded.kind, title=excluded.title,
+                   year=excluded.year, season=excluded.season, episode=excluded.episode, tmdb_id=excluded.tmdb_id
+                   WHERE transfers.accepted=0 OR transfers.moved<>'' OR transfers.tmdb_id IS NULL""",
+                (server, file_hash, item["media_type"], title(item), year(item), *(episode or (None, None)), item.get("id")),
             )
         try:
             mule.download(file_hash, row.get("ecid"))
@@ -193,9 +219,9 @@ class Organizer:
             raise ServiceError("El archivo ya no figura como vídeo completado en aMule.")
         with closing(self.connect()) as connection, connection:
             change = connection.execute(
-                """INSERT OR IGNORE INTO transfers (server, hash, kind, title, year, season, episode, accepted)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, 1)""",
-                (mule.base, digest, item["media_type"], title(item), year(item), *(episode or (None, None))),
+                """INSERT OR IGNORE INTO transfers (server, hash, kind, title, year, season, episode, accepted, tmdb_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)""",
+                (mule.base, digest, item["media_type"], title(item), year(item), *(episode or (None, None)), item.get("id")),
             )
             if not change.rowcount:
                 raise ServiceError("El archivo ya está asignado a la biblioteca.")
@@ -270,7 +296,7 @@ class Organizer:
                 moved.append(destination.name)
                 self.incorporated.put((server, file_hash, path, LibraryEntry(
                     job["kind"], job["title"], destination, job["year"], job["season"],
-                    job["episode"], video_resolution(destination.stem),
+                    job["episode"], video_resolution(destination.stem), job["tmdb_id"],
                 )))
             except OperationCancelled:
                 break

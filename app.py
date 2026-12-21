@@ -9,7 +9,7 @@ from pathlib import Path
 from threading import Event, Thread
 
 from PySide6.QtCore import QDate, QEasingCurve, QLoggingCategory, QPoint, QPropertyAnimation, QRectF, QSize, QStandardPaths, QTimer, Qt, QUrl
-from PySide6.QtGui import QColor, QDesktopServices, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtGui import QColor, QDesktopServices, QFont, QIcon, QImage, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QBoxLayout, QButtonGroup, QComboBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
     QListView, QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QStyledItemDelegate,
@@ -22,9 +22,9 @@ from discover_motion import DiscoverMotion, LOADING_ROLE
 from discover_view import DiscoverView
 from library import (
     LibraryInventory, LibraryScan, available_resolutions, identify, load_library_index, published_episodes,
-    resolve_library_series, save_library_index, scan_libraries, series_status,
+    resolve_library_series, save_library_index, series_status,
 )
-from library_metadata import fetch_details, fetch_image, filter_library_titles, load_local_metadata, read_local_image
+from library_metadata import fetch_details, fetch_image, filter_library_titles, load_local_metadata, main_cast, read_local_image
 from media_detail import CinemaPage, SeriesPage, image_path, portrait_icon
 from movie_player import MoviePlayer
 from organizer import Organizer
@@ -228,6 +228,7 @@ class Window(QWidget):
         self.local_metadata = {}
         self.local_records = {}
         self.local_metadata_jobs = {}
+        self.local_metadata_job_ids = {}
         self.series_collections = {}
         self.series_collection_jobs = {}
         self.movie_franchises = {}
@@ -237,6 +238,11 @@ class Window(QWidget):
         self.detail_backdrops = {}
         self.episode_jobs = {}
         self.library_scan_executor = ThreadPoolExecutor(max_workers=1)
+        self.library_index_executor = ThreadPoolExecutor(max_workers=1)
+        self.library_index_job = None
+        self.grouped_library_scan = None
+        self.library_groups = {}
+        self.library_identifiers = {}
         self.organizer_executor = ThreadPoolExecutor(max_workers=1)
         data = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.GenericDataLocation)
         data_directory = Path(data) / "MuleHub"
@@ -681,6 +687,7 @@ class Window(QWidget):
             for job in self.local_metadata_jobs.values():
                 job.cancel()
             self.local_metadata_jobs.clear()
+            self.local_metadata_job_ids.clear()
             self.local_metadata.clear()
             for job in self.series_collection_jobs.values():
                 job.cancel()
@@ -704,6 +711,7 @@ class Window(QWidget):
             for job in self.local_metadata_jobs.values():
                 job.cancel()
             self.local_metadata_jobs.clear()
+            self.local_metadata_job_ids.clear()
             self.scan_local_library()
             self.render_library()
 
@@ -723,7 +731,7 @@ class Window(QWidget):
         self.library_error = ""
         self.library_scan_locations = locations
         self.library_refresh_pending = False
-        self.library_job = self.library_scan_executor.submit(scan_libraries, locations, self.stop_event) if locations else None
+        self.library_job = self.library_scan_executor.submit(self.organizer.scan_library, locations) if locations else None
         if self.library_job is not None:
             self.library_timer.start()
         if new_locations:
@@ -747,7 +755,7 @@ class Window(QWidget):
                 self.apply_library_entries(job.result(), self.library_additions.values())
                 self.local_metadata = {key: item for key, item in self.local_metadata.items() if item}
                 self.queue_library_metadata()
-            except (ServiceError, OSError, ValueError, RuntimeError) as error:
+            except (ServiceError, OSError, ValueError, RuntimeError, sqlite3.Error) as error:
                 record_error("Escaneo de la biblioteca", error)
                 self.library_error = str(error) if isinstance(error, ServiceError) else describe_error(error)
             self.library_additions.clear()
@@ -1454,39 +1462,40 @@ class Window(QWidget):
             name = card.text().splitlines()[0]
             self.filter_media_catalog(self.detail_item["media_type"], {"actor": str(person_id)}, name)
 
+    def grouped_library(self):
+        if self.grouped_library_scan is not self.library_result:
+            groups = {}
+            identifiers = {}
+            for entry in self.library_result.entries if self.library_result else ():
+                if entry.kind in ("movie", "tv"):
+                    key = entry.kind, normalize(entry.title), entry.year
+                    groups.setdefault(key, []).append(entry)
+                    if entry.tmdb_id is not None:
+                        identifiers[key] = entry.tmdb_id
+            self.library_groups = groups
+            for key, identifier in identifiers.items():
+                if self.library_identifiers.get(key) != identifier and self.local_metadata.get(key) is None:
+                    self.local_metadata.pop(key, None)
+            self.library_identifiers = identifiers
+            self.grouped_library_scan = self.library_result
+        return self.library_groups
+
     def library_titles(self, kind):
-        known = {}
-        for shelves in self.catalog_pages.values():
-            for _, items in shelves:
-                for item in items:
-                    if item["media_type"] == kind:
-                        for alias in titles(item):
-                            known.setdefault(alias, {})[item["id"]] = item
-        if self.library_result:
-            found = {}
-            for entry in self.library_result.entries:
-                if entry.kind != kind:
-                    continue
-                name = normalize(entry.title)
-                candidates = [candidate for candidate in known.get(name, {}).values()
-                              if not entry.year or year(candidate) == entry.year]
-                cached = self.local_metadata.get((kind, name, entry.year))
-                if cached:
-                    item = cached
-                    key = ("tmdb", item["id"])
-                elif len(candidates) == 1:
-                    item = candidates[0]
-                    key = ("tmdb", item["id"])
-                else:
-                    item = {
-                        "media_type": kind,
-                        "title" if kind == "movie" else "name": entry.title,
-                        "release_date" if kind == "movie" else "first_air_date": entry.year,
-                    }
-                    key = (name, entry.year)
-                found[key] = item
-            return sorted(found.values(), key=lambda item: normalize(title(item)))
-        return []
+        found = {}
+        for key, entries in self.grouped_library().items():
+            if key[0] != kind:
+                continue
+            entry = entries[0]
+            item = self.local_metadata.get(key)
+            if item:
+                found[("tmdb", item["id"])] = item
+            else:
+                found[key] = {
+                    "media_type": kind,
+                    "title" if kind == "movie" else "name": entry.title,
+                    "release_date" if kind == "movie" else "first_air_date": entry.year,
+                }
+        return sorted(found.values(), key=lambda item: normalize(title(item)))
 
     def show_available(self):
         kind = self.kind
@@ -1497,9 +1506,7 @@ class Window(QWidget):
         items = [item for item in local_titles
                  if not query or any(query in variant for variant in titles(item))]
         items = filter_library_titles(items, self.discover.library_filters[kind])
-        self.available_results.clear()
-        self.fill_cards(self.available_results, items)
-        self.queue_library_metadata()
+        self.update_library_cards(items)
         self.pages.setCurrentWidget(self.available_page)
         if self.library_job is not None:
             self.status.setText("Escaneando la biblioteca local…")
@@ -1512,27 +1519,60 @@ class Window(QWidget):
         else:
             self.status.setText("" if items else "No hay títulos que coincidan.")
 
+    def update_library_cards(self, items):
+        view = self.available_results
+
+        def item_key(item):
+            return (item["media_type"], item.get("id"), normalize(title(item)) if not item.get("id") else "",
+                    year(item) if not item.get("id") else "")
+
+        wanted = {item_key(item) for item in items}
+        existing = {}
+        for row in reversed(range(view.count())):
+            card = view.item(row)
+            key = item_key(card.data(Qt.ItemDataRole.UserRole))
+            if key in wanted:
+                existing[key] = card
+            else:
+                view.takeItem(row)
+        for row, item in enumerate(items):
+            card = existing.get(item_key(item))
+            if card is None:
+                view.insertItem(row, self.make_catalog_card(view, item))
+            else:
+                if card.data(Qt.ItemDataRole.UserRole) != item:
+                    view.takeItem(view.row(card))
+                    view.insertItem(row, self.make_catalog_card(view, item))
+                elif view.row(card) != row:
+                    view.insertItem(row, view.takeItem(view.row(card)))
+
     def queue_library_metadata(self):
         if self.library_result is None or self.stop_event.is_set():
             return
         token = self.preferences.catalog_token
         catalog = Catalog(token, self.stop_event) if token else None
-        groups = {}
-        for entry in self.library_result.entries:
-            if entry.kind in ("movie", "tv"):
-                key = entry.kind, normalize(entry.title), entry.year
-                groups.setdefault(key, []).append(entry)
-        for key, entries in groups.items():
+        for key, entries in self.grouped_library().items():
+            identifier = self.library_identifiers.get(key)
+            cached = self.local_metadata.get(key)
+            if identifier is not None and cached and cached.get("id") != identifier:
+                self.local_metadata.pop(key, None)
+                self.local_records.pop(key, None)
             if key in self.local_metadata or key in self.local_metadata_jobs:
                 continue
             folders = sorted({entry.path.parent for entry in entries})
+            selected = {"id": identifier, "media_type": key[0]} if identifier is not None else None
             self.local_metadata_jobs[key] = self.metadata_executor.submit(
                 load_local_metadata, key, folders, catalog, entries[0].title, self.stop_event,
+                selected=selected,
             )
+            self.local_metadata_job_ids[key] = identifier
         if self.local_metadata_jobs:
             self.library_timer.start()
 
     def register_local_metadata(self, key, record):
+        identifier = self.library_identifiers.get(key)
+        if record and identifier is not None and record[0]["item"]["id"] != identifier:
+            return False
         self.local_metadata[key] = record[0]["item"] if record else None
         if record:
             self.local_records[key] = record
@@ -1544,13 +1584,17 @@ class Window(QWidget):
                     for number, episodes in data["seasons"].items() if int(number) > 0
                     for episode in episodes if episode.get("air_date") and episode["air_date"] <= today
                 }
+        return True
 
     def local_record(self, item):
+        return self.local_records.get(self.local_record_key(item))
+
+    def local_record_key(self, item):
         for entry in self.inventory.matching(item):
             key = entry.kind, normalize(entry.title), entry.year
             record = self.local_records.get(key)
             if record and record[0]["item"]["id"] == item.get("id"):
-                return record
+                return key
         return None
 
     def update_available_metadata(self):
@@ -1559,13 +1603,24 @@ class Window(QWidget):
             if not job.done():
                 continue
             del self.local_metadata_jobs[key]
+            requested_id = self.local_metadata_job_ids.pop(key, None)
             try:
                 record = job.result()
             except (ServiceError, OSError, KeyError, TypeError, ValueError) as error:
                 record_error("Datos de títulos de la biblioteca", error)
                 record = None
-            self.register_local_metadata(key, record)
+            if (record is None and self.library_identifiers.get(key) != requested_id
+                    or not self.register_local_metadata(key, record)):
+                self.local_metadata.pop(key, None)
+                self.queue_library_metadata()
+                continue
             changed |= record is not None
+            if (record and key[0] == "tv" and self.pages.currentWidget() == self.series_page
+                    and self.detail_item and self.detail_item.get("id") == record[0]["item"]["id"]
+                    and "aggregate_credits" in record[0]["item"]
+                    and "aggregate_credits" not in self.detail_item):
+                self.detail_item = {**self.detail_item, "aggregate_credits": record[0]["item"]["aggregate_credits"]}
+                self.render_main_cast(self.detail_item, self.series_page)
         if not changed:
             return
         if self.pages.currentWidget() == self.available_page:
@@ -1578,6 +1633,15 @@ class Window(QWidget):
 
     def make_card_view(self, label, horizontal=False, interactive=True, view_class=None):
         view = (view_class or (CarouselView if horizontal else QListWidget))()
+        view.cards_by_poster = None
+
+        def invalidate_posters(*_):
+            view.cards_by_poster = None
+
+        model = view.model()
+        model.rowsInserted.connect(invalidate_posters)
+        model.rowsRemoved.connect(invalidate_posters)
+        model.modelReset.connect(invalidate_posters)
         view.setViewMode(QListView.ViewMode.IconMode)
         view.setResizeMode(QListView.ResizeMode.Adjust)
         view.setMovement(QListView.Movement.Static)
@@ -1741,21 +1805,28 @@ class Window(QWidget):
         discover = view.objectName() == "discoverCards"
         placeholders = {kind: poster_icon(None, kind) for kind in ("movie", "tv")}
         for item in items:
-            path = poster_path(item)
-            label = f"{title(item)}\n{year(item) or 'Sin año'}"
-            if (discover or view.objectName() == "detailRelated") and item.get("vote_count"):
-                label += f"  ·  ★ {item['vote_average']:.1f}".replace(".", ",")
-            state = self.availability_for(item)
-            if not discover:
-                self.queue_artwork(path, item)
-            icon = self.catalog_card_icon(item, state) if state or path in self.artwork else placeholders[item["media_type"]]
-            card = QListWidgetItem(icon, label)
-            card.setData(Qt.ItemDataRole.UserRole, item)
-            card.setData(AVAILABILITY_ROLE, state)
-            self.set_card_accessibility(card, item, state)
-            view.addItem(card)
+            view.addItem(self.make_catalog_card(view, item, placeholders))
         if discover:
             QTimer.singleShot(0, self.queue_visible_discover_artwork)
+
+    def make_catalog_card(self, view, item, placeholders=None):
+        discover = view.objectName() == "discoverCards"
+        path = poster_path(item)
+        label = f"{title(item)}\n{year(item) or 'Sin año'}"
+        if (discover or view.objectName() == "detailRelated") and item.get("vote_count"):
+            label += f"  ·  ★ {item['vote_average']:.1f}".replace(".", ",")
+        state = self.availability_for(item)
+        if not discover:
+            self.queue_artwork(path, item)
+        if state or path in self.artwork or placeholders is None:
+            icon = self.catalog_card_icon(item, state)
+        else:
+            icon = placeholders[item["media_type"]]
+        card = QListWidgetItem(icon, label)
+        card.setData(Qt.ItemDataRole.UserRole, item)
+        card.setData(AVAILABILITY_ROLE, state)
+        self.set_card_accessibility(card, item, state)
+        return card
 
     def catalog_card_icon(self, item, state):
         return poster_icon(self.artwork.get(poster_path(item)), item["media_type"], state)
@@ -1769,17 +1840,18 @@ class Window(QWidget):
         card.setToolTip(escape(tooltip).replace("\n", "<br>"))
 
     def queue_artwork(self, path, item=None):
-        record = self.local_record(item) if path and item and path not in self.artwork else None
-        if record:
-            image = QPixmap()
-            if image.loadFromData(read_local_image(record[1], "poster")):
-                self.artwork[path] = image
         if path and path not in self.artwork and path not in self.artwork_jobs:
-            self.artwork_jobs[path] = self.artwork_executor.submit(
-                request, "https://image.tmdb.org/t/p/w185" + path, binary=True,
-            )
+            record = self.local_record(item) if item else None
+            self.artwork_jobs[path] = self.artwork_executor.submit(self.load_artwork, path, record)
             self.artwork_timer.start()
         return self.artwork.get(path)
+
+    @staticmethod
+    def load_artwork(path, record):
+        image = QImage.fromData(read_local_image(record[1], "poster")) if record else QImage()
+        if image.isNull():
+            image = QImage.fromData(request("https://image.tmdb.org/t/p/w185" + path, binary=True))
+        return image
 
     def update_artwork(self):
         backdrop_job = self.detail_backdrop_job
@@ -1800,10 +1872,10 @@ class Window(QWidget):
             if not future.done():
                 continue
             del self.artwork_jobs[path]
-            image = QPixmap()
             try:
-                if image.loadFromData(future.result()):
-                    self.artwork[path] = image
+                image = future.result()
+                if not image.isNull():
+                    self.artwork[path] = QPixmap.fromImage(image)
                     updated.add(path)
             except ServiceError:
                 continue
@@ -1812,13 +1884,17 @@ class Window(QWidget):
         if not updated:
             return
         for view in (self.results, self.available_results, self.recommendations, self.collection_cards, *self.shelves):
-            for row in range(view.count()):
-                card = view.item(row)
-                item = card.data(Qt.ItemDataRole.UserRole)
-                if item is None:
-                    continue
-                path = poster_path(item)
-                if path in updated:
+            if view.cards_by_poster is None:
+                cards = {}
+                for row in range(view.count()):
+                    card = view.item(row)
+                    item = card.data(Qt.ItemDataRole.UserRole)
+                    if item is not None and (path := poster_path(item)):
+                        cards.setdefault(path, []).append(card)
+                view.cards_by_poster = cards
+            for path in updated:
+                for card in view.cards_by_poster.get(path, ()):
+                    item = card.data(Qt.ItemDataRole.UserRole)
                     card.setIcon(self.catalog_card_icon(item, card.data(AVAILABILITY_ROLE)))
         for row in range(self.cast_view.count()):
             card = self.cast_view.item(row)
@@ -2010,7 +2086,7 @@ class Window(QWidget):
         if job:
             def use_record(record):
                 self.register_local_metadata(key, record)
-                display(self.local_metadata[key])
+                display(self.local_metadata.get(key))
 
             def lookup_local():
                 try:
@@ -2024,7 +2100,7 @@ class Window(QWidget):
         if self.local_metadata.get(key):
             display(self.local_metadata[key])
             return
-        if token:
+        if token and key not in self.library_identifiers:
             def lookup():
                 return Catalog(token, self.stop_event).find_exact(kind, title(item), year(item))
 
@@ -2058,12 +2134,22 @@ class Window(QWidget):
         if not resolved:
             self.status.setText("Título de la biblioteca local sin ficha asociada en TMDB.")
             return
-        record = self.local_record(item)
+        key = self.local_record_key(item)
+        record = self.local_records.get(key)
+        token = self.preferences.catalog_token
         if record:
             data, path = record
             self.show_detail((data["item"], read_local_image(path, "backdrop")), page)
+            if (not movie and token and "aggregate_credits" not in data["item"]
+                    and key not in self.local_metadata_jobs):
+                catalog = Catalog(token, self.stop_event)
+                self.local_metadata_jobs[key] = self.metadata_executor.submit(
+                    load_local_metadata, key, [path.parent.parent], catalog, title(item), self.stop_event,
+                    refresh_cast=True,
+                )
+                self.local_metadata_job_ids[key] = data["item"]["id"] if key in self.library_identifiers else None
+                self.library_timer.start()
             return
-        token = self.preferences.catalog_token
         cached = self.online_details.get((item["media_type"], item["id"]))
         if cached:
             self.show_online_detail(cached, page, token)
@@ -2108,6 +2194,7 @@ class Window(QWidget):
                 )
 
             self.local_metadata_jobs[key] = self.metadata_executor.submit(load_selected)
+            self.local_metadata_job_ids[key] = self.library_identifiers.get(key)
             self.library_timer.start()
 
     def show_detail(self, result, page):
@@ -2135,7 +2222,21 @@ class Window(QWidget):
         self.mark_detail_availability(item)
         page.set_backdrop(backdrop)
         self.show_poster(item)
-        cast = item.get("credits", {}).get("cast", [])[:18]
+        self.render_main_cast(item, page)
+        related = item.get("similar", {}).get("results") or item.get("recommendations", {}).get("results", [])
+        recommendations = [
+            {**candidate, "media_type": item["media_type"]}
+            for candidate in related
+            if candidate["id"] != item["id"]
+        ]
+        self.fill_cards(self.recommendations, recommendations)
+        self.recommendations_section.setVisible(bool(recommendations))
+        if page == self.series_page and page.selected_season is not None:
+            self.load_episodes(page.selected_season)
+
+    def render_main_cast(self, item, page):
+        self.cast_view.clear()
+        cast = main_cast(item)
         movie = page == self.movie_page
         for person in cast:
             path = image_path(person.get("profile_path"))
@@ -2148,18 +2249,8 @@ class Window(QWidget):
             card.setToolTip(escape(label).replace("\n", "<br>"))
             self.cast_view.addItem(card)
             self.queue_artwork(path)
-        related = item.get("similar", {}).get("results") or item.get("recommendations", {}).get("results", [])
-        recommendations = [
-            {**candidate, "media_type": item["media_type"]}
-            for candidate in related
-            if candidate["id"] != item["id"]
-        ]
-        self.fill_cards(self.recommendations, recommendations)
         self.cast_section.setVisible(bool(cast))
         page.set_cast_available(bool(cast))
-        self.recommendations_section.setVisible(bool(recommendations))
-        if page == self.series_page and page.selected_season is not None:
-            self.load_episodes(page.selected_season)
 
     def load_episodes(self, season):
         series_id = self.detail_item["id"]
@@ -2283,13 +2374,29 @@ class Window(QWidget):
     def apply_library_entries(self, scan, additions):
         entries = {entry.path: entry for entry in scan.entries}
         entries.update((entry.path, entry) for entry in additions)
-        self.library_result = LibraryScan(list(entries.values()), scan.unreadable)
-        self.inventory = LibraryInventory(self.library_result.entries)
+        result = LibraryScan(list(entries.values()), scan.unreadable)
+        changed = result != self.library_result
+        job = self.library_index_job
+        retry = job is not None and job.done() and not job.cancelled() and not job.result()
+        if not changed and not retry:
+            return
+        if changed:
+            self.library_result = result
+            self.inventory = LibraryInventory(result.entries)
         if self.library_scan_locations and not self.stop_event.is_set():
-            try:
-                save_library_index(self.library_index_path, self.library_scan_locations, self.library_result)
-            except OSError as error:
-                record_error("Guardado del índice de la biblioteca", error)
+            if job is not None:
+                job.cancel()
+            self.library_index_job = self.library_index_executor.submit(
+                self.persist_library_index, self.library_scan_locations, result,
+            )
+
+    def persist_library_index(self, locations, result):
+        try:
+            save_library_index(self.library_index_path, locations, result)
+        except OSError as error:
+            record_error("Guardado del índice de la biblioteca", error)
+            return False
+        return True
 
     def update_incorporated_files(self):
         additions = {}
@@ -2364,10 +2471,12 @@ class Window(QWidget):
         )
         for executor in executors:
             executor.shutdown(wait=False, cancel_futures=True)
+        self.library_index_executor.shutdown(wait=False)
 
         def wait_workers():
             for executor in executors:
                 executor.shutdown(wait=True)
+            self.library_index_executor.shutdown(wait=True)
             self.workers_stopped.set()
 
         Thread(target=wait_workers, name="mulehub-shutdown").start()

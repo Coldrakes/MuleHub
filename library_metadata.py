@@ -12,7 +12,7 @@ def fetch_details(catalog, item):
     kind = item["media_type"]
     details = catalog.get(
         f"{kind}/{item['id']}",
-        append_to_response="credits,recommendations,videos,similar" + (",external_ids" if kind == "tv" else ""),
+        append_to_response="credits,recommendations,videos,similar" + (",external_ids,aggregate_credits" if kind == "tv" else ""),
         include_video_language="es,en",
     )
     return {**item, **details}
@@ -27,7 +27,7 @@ def fetch_image(path, size):
     return b""
 
 
-def load_local_metadata(key, folders, catalog, name, stop_event, *, selected=None, details=None):
+def load_local_metadata(key, folders, catalog, name, stop_event, *, selected=None, details=None, refresh_cast=False):
     kind, _, release_year = key
     digest = sha256(json.dumps(key, ensure_ascii=False).encode("utf-8")).hexdigest()[:20]
     paths = [folder / ".mulehub" / f"{digest}.json" for folder in folders]
@@ -37,9 +37,23 @@ def load_local_metadata(key, folders, catalog, name, stop_event, *, selected=Non
             if (data["version"] == 1 and data["item"]["media_type"] == kind and data["item"]["id"]
                     and (selected is None or data["item"]["id"] == selected["id"])
                     and isinstance(data["seasons"], dict)):
-                return data, path
+                break
         except (OSError, KeyError, TypeError, ValueError):
             continue
+    else:
+        data = None
+    if data is not None:
+        item = data["item"]
+        if refresh_cast and kind == "tv" and catalog is not None and "aggregate_credits" not in item:
+            try:
+                credits = catalog.get(f"tv/{item['id']}/aggregate_credits")
+            except ServiceError as error:
+                record_error("Actualización del reparto de la serie", error)
+            else:
+                if isinstance(credits.get("cast"), list):
+                    item["aggregate_credits"] = credits
+                    write_local_metadata(path, data, stop_event)
+        return data, path
     if catalog is None:
         return None
     item = selected or catalog.find_exact(kind, name, release_year)
@@ -56,7 +70,6 @@ def load_local_metadata(key, folders, catalog, name, stop_event, *, selected=Non
             seasons[str(number)] = catalog.get(f"tv/{item['id']}/season/{number}")["episodes"]
     data = {"version": 1, "item": item, "seasons": seasons}
     path = paths[0]
-    temporary = None
     try:
         path.parent.mkdir(exist_ok=True)
         for field, size in (("poster", "w185"), ("backdrop", "w1280")):
@@ -64,7 +77,16 @@ def load_local_metadata(key, folders, catalog, name, stop_event, *, selected=Non
             image = fetch_image(item.get(f"{field}_path"), size)
             if image:
                 path.with_suffix(f".{field}.jpg").write_bytes(image)
-        check_cancelled(stop_event)
+    except OSError as error:
+        record_error("Guardado de imágenes de la biblioteca", error)
+    write_local_metadata(path, data, stop_event)
+    return data, path
+
+
+def write_local_metadata(path, data, stop_event):
+    check_cancelled(stop_event)
+    temporary = None
+    try:
         with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as file:
             temporary = path.parent / file.name
             json.dump(data, file, ensure_ascii=False)
@@ -77,7 +99,22 @@ def load_local_metadata(key, folders, catalog, name, stop_event, *, selected=Non
                 temporary.unlink(missing_ok=True)
             except OSError as error:
                 record_error("Limpieza de metadatos temporales", error)
-    return data, path
+
+
+def main_cast(item):
+    if item["media_type"] == "tv":
+        cast = (item.get("aggregate_credits") or {}).get("cast") or []
+        if cast:
+            ranked = sorted(cast, key=lambda person: (-(person.get("total_episode_count") or 0),
+                                                       person.get("order") or 0))
+            return [
+                {**person, "character": max(
+                    (role for role in person.get("roles") or [] if role.get("character")),
+                    key=lambda role: role.get("episode_count") or 0, default={},
+                ).get("character")}
+                for person in ranked[:18]
+            ]
+    return (item.get("credits") or {}).get("cast", [])[:18]
 
 
 def read_local_image(path, field):

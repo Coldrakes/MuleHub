@@ -116,7 +116,12 @@ class TransferTable(QTableWidget):
                 (3, f"{byte_size(speed)}/s" if speed else "—"), (4, source_count), (5, state),
                 (6, remaining),
             ):
-                self.setItem(row, column, table_item(value, tone if column == 5 else ""))
+                cell = self.item(row, column)
+                cell_tone = tone if column == 5 else ""
+                if cell is None or cell.text() != value or cell.data(Qt.ItemDataRole.UserRole) != cell_tone:
+                    cell = table_item(value, cell_tone)
+                    cell.setData(Qt.ItemDataRole.UserRole, cell_tone)
+                    self.setItem(row, column, cell)
             bar = self.cellWidget(row, 2)
             percent = (transfer.get("progress") or {}).get("percent")
             if not isinstance(percent, (int, float)):
@@ -128,8 +133,11 @@ class TransferTable(QTableWidget):
             bar.setFormat(f"{target / 10:g}%")
             if bar.value() < 0:
                 bar.setValue(target)
-            elif bar.value() != target:
+            elif (
+                bar.animation.state() != QPropertyAnimation.State.Running or bar.animation.endValue() != target
+            ):
                 bar.animation.stop()
-                bar.animation.setStartValue(bar.value())
-                bar.animation.setEndValue(target)
-                bar.animation.start()
+                if bar.value() != target:
+                    bar.animation.setStartValue(bar.value())
+                    bar.animation.setEndValue(target)
+                    bar.animation.start()
