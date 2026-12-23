@@ -12,7 +12,7 @@ try {
     Get-Command $InnoSetup -ErrorAction Stop | Out-Null
 
     & $Python -m PyInstaller --noconfirm --clean --windowed --name MuleHub `
-        --specpath build `
+        --specpath build --icon "$root/mulehub.ico" --add-data "$root/mulehub.ico:." `
         --add-data "$root/catalog.qss:." --add-data "$root/tmdb.svg:." --hidden-import keyring.backends.Windows app.py
     if ($LASTEXITCODE -ne 0) { throw "PyInstaller no pudo empaquetar MuleHub." }
 

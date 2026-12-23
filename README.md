@@ -4,7 +4,11 @@ Aplicación de escritorio para Windows que consulta películas y series en TMDB 
 
 ## Puesta en marcha
 
-En Windows x64, abre el instalador de MuleHub publicado en [GitHub Releases](https://github.com/Coldrakes/MuleHub/releases). El instalador solicita permisos de administrador al iniciarse y propone `Archivos de programa\MuleHub`. Puedes elegir otra carpeta durante la instalación. Si no detecta una instalación de aMule, ofrece instalar la versión oficial que incluye la API y la interfaz web. En una instalación nueva, abre **Preferencias → Controles remotos** de aMule, activa las conexiones externas y el inicio de **amuleapi**, configura las contraseñas de conexión externa y de administrador de la API, conserva la dirección `127.0.0.1` y reinicia aMule. Luego guarda la contraseña de administrador en MuleHub. Desde **Ajustes → General → Abrir interfaz web de aMule** puedes acceder al navegador.
+En Windows x64, abre el instalador de MuleHub publicado en [GitHub Releases](https://github.com/Coldrakes/MuleHub/releases). El instalador solicita permisos de administrador al iniciarse y propone `Archivos de programa\MuleHub`. Puedes elegir otra carpeta durante la instalación. Si no detecta aMule, ofrece instalar la versión oficial con la API y la interfaz web.
+
+La opción **Configurar automáticamente la conexión local con aMule** está activada por defecto. Si todavía no hay una contraseña de administrador de **amuleapi**, el instalador te pide que la elijas y la guarda en el Administrador de credenciales de Windows. Habilita las conexiones externas y el inicio de **amuleapi** en `127.0.0.1`, y comprueba la conexión. Si aMule muestra su asistente inicial, complétalo para configurar las redes eD2k o Kad. Desde **Ajustes → General → Abrir interfaz web de aMule** puedes acceder al navegador.
+
+Para una instalación existente, MuleHub usa la contraseña del Administrador de credenciales de Windows. Si falta o aMule la rechaza, el instalador te pide la contraseña actual y la guarda tras comprobarla. Cuando aMule está abierto y requiere cambios, el instalador te permite cerrarlo y reintentar. Las instalaciones silenciosas solo usan las credenciales ya guardadas. Las configuraciones portables y las conexiones remotas se ajustan manualmente.
 
 En PowerShell, desde la raíz del proyecto y con Python 3.10 o posterior:
 

@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QSizePolicy, QStackedWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
+from amule_setup import configure_installed_amule
 from automatic_requests import AutomaticRequests
 from diagnostics import configure_diagnostics, describe_error, record_error, record_request, report_unhandled_error
 from discover_motion import DiscoverMotion, LOADING_ROLE
@@ -2432,6 +2433,9 @@ if __name__ == "__main__":
     )
     application = QApplication(sys.argv)
     application.setApplicationVersion(VERSION)
+    application.setWindowIcon(QIcon(str(Path(__file__).with_name("mulehub.ico"))))
+    if len(sys.argv) == 3 and sys.argv[1] in {"--configure-amule", "--configure-amule-silent"}:
+        sys.exit(configure_installed_amule(sys.argv[2], interactive=sys.argv[1] == "--configure-amule"))
     sys.excepthook = report_unhandled_error
     window = Window()
     signal.signal(signal.SIGINT, lambda _signal, _frame: QTimer.singleShot(0, window.close))
