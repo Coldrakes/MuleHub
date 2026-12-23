@@ -1,3 +1,4 @@
+import ctypes
 import json
 import signal
 import sys
@@ -2427,6 +2428,8 @@ class Window(QWidget):
 
 
 if __name__ == "__main__":
+    if sys.platform == "win32":
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(ctypes.c_wchar_p("Coldrakes.MuleHub"))
     QLoggingCategory.setFilterRules(
         "qt.multimedia.ffmpeg.info=false\n"
         "qt.multimedia.ffmpeg.mediadataholder.info=false"
@@ -2438,6 +2441,7 @@ if __name__ == "__main__":
         sys.exit(configure_installed_amule(sys.argv[2], interactive=sys.argv[1] == "--configure-amule"))
     sys.excepthook = report_unhandled_error
     window = Window()
+    window.setWindowIcon(application.windowIcon())
     signal.signal(signal.SIGINT, lambda _signal, _frame: QTimer.singleShot(0, window.close))
     window.showMaximized()
     sys.exit(application.exec())

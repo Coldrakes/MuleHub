@@ -172,6 +172,16 @@ def titles(item):
     return list(dict.fromkeys(normalize(name) for name in (title(item), original, item.get("library_title")) if name))
 
 
+def media_search_titles(item):
+    variants = titles(item)
+    original = item.get("original_title") or item.get("original_name")
+    localized = re.fullmatch(r"(.+?)\s+\(([^()]+)\)", title(item))
+    if original and localized and normalize(localized[2]) == normalize(original):
+        # Algunos títulos localizados incluyen el original entre paréntesis.
+        variants = [normalize(localized[1]), *variants[1:], variants[0]]
+    return list(dict.fromkeys(filter(None, variants)))
+
+
 EPISODE_MARKER = re.compile(
     r"\b(?:s(?:eason)?|t(?:emporada)?)\s*(\d{1,2})\s*"
     r"(?:episodes?|episodios?|cap(?:itulo)?s?|[ecx])\s*(\d{1,3})\b"
@@ -246,7 +256,7 @@ def release_suffix(name, variants, release_year):
 def ranked_results(rows, item, episode=None, language="", resolution="1080p", *,
                    require_language=False, allow_redownload=False):
     candidates = []
-    title_variants = titles(item)
+    title_variants = media_search_titles(item)
     for row in advertised_names(rows):
         name = row["name"]
         stem = normalize(PurePath(name).stem)
@@ -440,12 +450,11 @@ class Mule:
 
     def find_media(self, item, episode, network, language, resolution, *,
                    exclude=(), require_language=False, allow_redownload=False):
-        variants = titles(item)
+        names = media_search_titles(item)
         if episode is None:
-            names = (title(item), *variants[1:])
             batches = (names, tuple(f"{name} {year(item)}".strip() for name in names))
         else:
-            batches = tuple(zip(*(episode_queries(variant, episode) for variant in variants)))
+            batches = tuple(zip(*(episode_queries(name, episode) for name in names)))
         rows = []
         ranked = []
         searched = set()

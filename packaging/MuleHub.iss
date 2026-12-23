@@ -32,9 +32,10 @@ Name: "amuleconfig"; Description: "Configurar automáticamente la conexión loca
 
 [Files]
 Source: "..\dist\MuleHub\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\mulehub.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\MuleHub"; Filename: "{app}\MuleHub.exe"
+Name: "{autoprograms}\MuleHub"; Filename: "{app}\MuleHub.exe"; IconFilename: "{app}\mulehub.ico"; AppUserModelID: "Coldrakes.MuleHub"
 
 [Run]
 Filename: "{app}\MuleHub.exe"; Description: "Abrir MuleHub"; Flags: nowait postinstall skipifsilent
