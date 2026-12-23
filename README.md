@@ -22,7 +22,7 @@ python -m venv .venv
 
 Usa el selector de películas y series para cambiar los carruseles. El botón **Filtros** abre un panel lateral con opciones de género, año, idioma, país, valoración y ordenación. Las búsquedas y filtros cargan suficientes resultados para llenar la cuadrícula cuando los hay y solicitan más al acercarte al final. Cuando hay texto de búsqueda, los filtros se aplican sobre las páginas devueltas por TMDB y la ordenación abarca los resultados ya cargados.
 
-En la ficha de una serie, **Saga** muestra el nombre de la colección cuando MuleHub identifica títulos vinculados. Las sagas verificadas, como Dexter, aparecen directamente. Para otras series se consultan en Wikidata los vínculos de pertenencia a una serie o franquicia, los spin-offs, las continuaciones y los vínculos narrativos etiquetados como precuela o secuela. Al pulsar el nombre se cargan las fichas de TMDB y se abre el listado dentro de MuleHub.
+En la ficha de una película, **Saga** aparece cuando TMDB incluye una colección en sus metadatos. Al pulsar su nombre, MuleHub carga las películas de esa colección y muestra el listado dentro de la aplicación.
 
 ## Ajustes
 

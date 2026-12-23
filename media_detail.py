@@ -726,8 +726,8 @@ class SeriesPage(CinemaPage):
     episode_play_requested = Signal(int, int, str)
 
     def __init__(self, go_back, load_season, download_episode, queue_artwork, request_series, request_season,
-                 filter_catalog, show_collection):
-        super().__init__(go_back, filter_catalog, kind="tv", show_collection=show_collection)
+                 filter_catalog):
+        super().__init__(go_back, filter_catalog, kind="tv")
         self.season_section = QWidget()
         self.season_section.setObjectName("seasonBrowser")
         self.season_browser = QBoxLayout(QBoxLayout.Direction.LeftToRight, self.season_section)

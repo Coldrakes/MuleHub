@@ -30,7 +30,6 @@ from movie_player import MoviePlayer
 from organizer import Organizer
 from preferences import OptionsPage, PreferenceStore
 from requests_view import TransferTable, compact_table, table_item
-from series_collections import known_series_collection, load_franchise, load_franchise_parts
 from services import Catalog, Mule, ServiceError, normalize, request, title, titles, year
 from updates import RELEASES_URL, check_for_update
 from version import VERSION
@@ -229,10 +228,6 @@ class Window(QWidget):
         self.local_records = {}
         self.local_metadata_jobs = {}
         self.local_metadata_job_ids = {}
-        self.series_collections = {}
-        self.series_collection_jobs = {}
-        self.movie_franchises = {}
-        self.movie_franchise_jobs = {}
         self.online_details = {}
         self.detail_backdrop_job = None
         self.detail_backdrops = {}
@@ -534,7 +529,6 @@ class Window(QWidget):
             lambda: self.add_automatic_request(scope="series"),
             lambda season: self.add_automatic_request(scope="season", season=season),
             self.filter_media_catalog,
-            self.open_collection,
         )
         self.series_page.set_automatic(self.preferences.auto_download)
         self.series_page.episode_play_requested.connect(self.play_local_episode)
@@ -606,6 +600,7 @@ class Window(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.controls)
         self.update_layout()
+        self.pages.currentChanged.connect(self.clear_detail_collection)
         self.organizer_timer.start()
         self.request_organization()
         if self.preferences.library_locations:
@@ -689,20 +684,11 @@ class Window(QWidget):
             self.local_metadata_jobs.clear()
             self.local_metadata_job_ids.clear()
             self.local_metadata.clear()
-            for job in self.series_collection_jobs.values():
-                job.cancel()
-            self.series_collection_jobs.clear()
-            self.series_collections.clear()
-            for job in self.movie_franchise_jobs.values():
-                job.cancel()
-            self.movie_franchise_jobs.clear()
-            self.movie_franchises.clear()
+            self.clear_detail_collection()
             self.online_details.clear()
             for job in self.episode_jobs.values():
                 job.cancel()
             self.episode_jobs.clear()
-            self.movie_page.set_collection()
-            self.series_page.set_collection()
             self.coverage = {key: value for key, value in self.coverage.items() if value is not None}
             self.refresh_availability()
         if library_changed:
@@ -777,11 +763,9 @@ class Window(QWidget):
         if changed:
             self.refresh_availability()
         self.update_available_metadata()
-        self.update_series_collections()
-        self.update_movie_franchises()
         self.update_episode_jobs()
         if not (self.library_job or self.coverage_jobs or self.local_metadata_jobs
-                or self.series_collection_jobs or self.movie_franchise_jobs or self.episode_jobs):
+                or self.episode_jobs):
             self.library_timer.stop()
 
     def render_library(self):
@@ -1919,98 +1903,35 @@ class Window(QWidget):
         self.status.clear()
 
     def open_collection(self, collection_id):
-        if self.pages.currentWidget() not in (self.movie_page, self.series_page) or not self.detail_item:
+        if self.pages.currentWidget() != self.movie_page or not self.detail_item or self.timer.isActive():
             return
-        kind = self.detail_item["media_type"]
-        collections = self.series_collections if kind == "tv" else self.movie_franchises
-        collection = collections.get(collection_id)
-        if not collection:
-            return
-        previous = self.collection_context if self.return_page == self.collection_page else None
-        if previous and previous["data"] is collection:
-            self.display_collection({**previous, "visible_kind": kind})
-            return
+        origin = self.detail_item
+        collection = origin.get("belongs_to_collection") or {}
         token = self.preferences.catalog_token
-        origin, return_page = self.detail_item, self.return_page
+        if not token or collection.get("id") != collection_id:
+            return
+        return_page = self.return_page
+        previous = self.collection_context if return_page == self.collection_page else None
 
-        def loaded(collection):
+        def loaded(result):
+            if self.pages.currentWidget() != self.movie_page or self.detail_item is not origin:
+                return
             self.display_collection({
-                "id": collection_id, "kind": kind, "data": collection,
+                "id": collection_id, "kind": "movie", "data": result,
                 "origin": origin, "return_page": return_page, "previous": previous,
             })
 
-        if "parts" in collection:
-            loaded(collection)
-            return
-
-        def loaded_parts(result):
-            collection.update(result)
-            for part in collection["parts"]:
-                index = self.series_collections if part["media_type"] == "tv" else self.movie_franchises
-                if "groups" in collection or not index.get(part["id"]):
-                    index[part["id"]] = collection
-            loaded(collection)
-
         self.run(
             "Cargando títulos de la saga…",
-            lambda: load_franchise_parts(Catalog(token, self.stop_event), collection, origin),
-            loaded_parts, page_loading=True,
+            lambda: Catalog(token, self.stop_event).get(f"collection/{collection_id}"),
+            loaded, page_loading=True,
         )
 
-    def show_movie_franchise(self, movie_id):
-        collection = self.movie_franchises.get(movie_id)
-        if collection:
-            self.movie_page.set_collection(movie_id, collection["name"])
-        else:
-            self.movie_page.set_collection()
-
-    def update_movie_franchises(self):
-        for movie_id, job in tuple(self.movie_franchise_jobs.items()):
-            if not job.done():
-                continue
-            del self.movie_franchise_jobs[movie_id]
-            try:
-                collection = job.result()
-            except (ServiceError, OSError, KeyError, TypeError, ValueError) as error:
-                record_error("Consulta de franquicia de películas", error)
-                continue
-            existing = self.movie_franchises.get(movie_id)
-            if not existing or "parts" not in existing:
-                self.movie_franchises[movie_id] = collection
-            if self.pages.currentWidget() == self.movie_page and self.detail_item:
-                self.show_movie_franchise(self.detail_item.get("id"))
-
-    def show_series_collection(self, series_id):
-        if series_id not in self.series_collections:
-            known = known_series_collection(series_id)
-            if known:
-                for identifier in known["ids"]:
-                    self.series_collections[identifier] = known
-        collection = self.series_collections.get(series_id)
-        if collection:
-            self.series_page.set_collection(series_id, collection["name"])
-        else:
-            self.series_page.set_collection()
-
-    def update_series_collections(self):
-        for series_id, job in tuple(self.series_collection_jobs.items()):
-            if not job.done():
-                continue
-            del self.series_collection_jobs[series_id]
-            try:
-                collection = job.result()
-            except (ServiceError, OSError, KeyError, TypeError, ValueError) as error:
-                record_error("Consulta de saga de series", error)
-                continue
-            existing = self.series_collections.get(series_id)
-            if not existing or "parts" not in existing:
-                self.series_collections[series_id] = collection
-                if collection:
-                    for identifier in collection.get("ids", ()):
-                        if not self.series_collections.get(identifier):
-                            self.series_collections[identifier] = collection
-            if self.pages.currentWidget() == self.series_page and self.detail_item:
-                self.show_series_collection(self.detail_item.get("id"))
+    def clear_detail_collection(self, *_):
+        self.movie_page.set_collection()
+        if self.pages.currentWidget() not in (self.movie_page, self.series_page, self.collection_page):
+            self.collection_context = None
+            self.collection_cards.clear()
 
     def display_collection(self, context):
         self.collection_context = context
@@ -2109,6 +2030,7 @@ class Window(QWidget):
             display(None)
 
     def open_detail(self, item, page):
+        self.clear_detail_collection()
         page.set_backdrop(b"")
         page.show_media(item)
         self.mark_detail_availability(item)
@@ -2124,11 +2046,9 @@ class Window(QWidget):
         page.set_cast_available(False)
         if movie:
             page.download_button.setVisible(resolved)
-            self.show_movie_franchise(item.get("id"))
         else:
             self.series_page.reset_seasons()
             self.series_page.set_automatic(resolved and self.preferences.auto_download)
-            self.show_series_collection(item.get("id"))
         self.pages.setCurrentWidget(page)
         page.verticalScrollBar().setValue(0)
         if not resolved:
@@ -2201,24 +2121,11 @@ class Window(QWidget):
         item, backdrop = result
         self.detail_item = item
         page.show_media(item)
-        if page == self.movie_page:
-            movie_id = item["id"]
-            token = self.preferences.catalog_token
-            if token and movie_id not in self.movie_franchises and movie_id not in self.movie_franchise_jobs:
-                self.movie_franchise_jobs[movie_id] = self.discover_executor.submit(
-                    load_franchise, Catalog(token, self.stop_event), item,
-                )
-                self.library_timer.start()
-            self.show_movie_franchise(movie_id)
         if page == self.series_page:
             page.show_seasons(item.get("seasons", []))
-            series_id = item["id"]
-            token = self.preferences.catalog_token
-            if token and series_id not in self.series_collections and series_id not in self.series_collection_jobs:
-                self.series_collection_jobs[series_id] = self.discover_executor.submit(
-                    load_franchise, Catalog(token, self.stop_event), item,
-                )
-                self.library_timer.start()
+        if page == self.movie_page:
+            collection = item.get("belongs_to_collection") or {}
+            page.set_collection(collection.get("id"), collection.get("name") or "")
         self.mark_detail_availability(item)
         page.set_backdrop(backdrop)
         self.show_poster(item)

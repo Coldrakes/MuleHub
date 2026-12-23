@@ -12,7 +12,7 @@ def fetch_details(catalog, item):
     kind = item["media_type"]
     details = catalog.get(
         f"{kind}/{item['id']}",
-        append_to_response="credits,recommendations,videos,similar" + (",external_ids,aggregate_credits" if kind == "tv" else ""),
+        append_to_response="credits,recommendations,videos,similar" + (",aggregate_credits" if kind == "tv" else ""),
         include_video_language="es,en",
     )
     return {**item, **details}
