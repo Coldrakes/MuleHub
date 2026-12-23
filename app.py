@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
 )
 
 from automatic_requests import AutomaticRequests
-from diagnostics import configure_diagnostics, describe_error, record_error
+from diagnostics import configure_diagnostics, describe_error, record_error, record_request, report_unhandled_error
 from discover_motion import DiscoverMotion, LOADING_ROLE
 from discover_view import DiscoverView
 from library import (
@@ -259,6 +259,7 @@ class Window(QWidget):
         self.queue_job = None
         self.queue_server = None
         self.queue_rows = {}
+        self.transfer_log_snapshot = {}
         self.shown_move = None
         self.next_queue_check = 0
         self.organizer_job = None
@@ -966,12 +967,21 @@ class Window(QWidget):
 
     def show_downloads(self, rows, unassigned):
         self.queue_rows = {}
+        snapshot = {}
         for row in rows:
             digest = row["hash"].lower()
+            status = row.get("status")
+            percent = (row.get("progress") or {}).get("percent")
+            progress = int(percent) // 5 * 5 if isinstance(percent, (int, float)) and 0 <= percent <= 100 else None
+            sources = (row.get("sources") or {}).get("total")
+            snapshot[digest] = status, progress, sources
+            if self.transfer_log_snapshot.get(digest) != snapshot[digest]:
+                record_request("download_status", file_hash=digest, status=status, progress=progress, sources=sources)
             if digest in unassigned:
                 self.queue_rows[digest] = {**row, "status": "unassigned"}
             elif row.get("status") != "completed":
                 self.queue_rows[digest] = row
+        self.transfer_log_snapshot = snapshot
         self.render_downloads()
         self.status.clear()
 
@@ -1070,6 +1080,7 @@ class Window(QWidget):
         preferences = self.preferences
         if self.queue_server != preferences.mule_url:
             self.queue_rows = {}
+            self.transfer_log_snapshot.clear()
             self.download_table.update_transfers({})
         if self.queue_job is not None:
             if not self.queue_job.done():
@@ -1080,6 +1091,7 @@ class Window(QWidget):
             try:
                 server, rows, unassigned = job.result()
             except (ServiceError, OSError, sqlite3.Error) as error:
+                record_error("Lectura de la cola de aMule", error)
                 self.status.setText(str(error) if isinstance(error, ServiceError) else describe_error(error))
                 return
             if server == preferences.mule_url:
@@ -1185,11 +1197,14 @@ class Window(QWidget):
                 result = future.result()
             except (ServiceError, OSError, KeyError, TypeError, ValueError) as error:
                 record_error("Búsqueda manual en aMule", error)
+                record_request("error", **entry["log_ref"], error_type=type(error).__name__,
+                               http=getattr(error, "status", None))
                 entry.update(
                     state=str(error) if isinstance(error, ServiceError) else "No se pudo completar la búsqueda.",
                     tone="error",
                 )
             else:
+                record_request("results" if result[1] else "missing", **entry["log_ref"], results=len(result[1]))
                 if result[1]:
                     entry["result"] = result
                     entry["state"] = f"{len(result[1])} resultados · Listos para revisar"
@@ -1389,11 +1404,13 @@ class Window(QWidget):
         try:
             self.callback(self.future.result())
         except ServiceError as error:
+            record_error(self.operation, error)
             status.setText(str(error))
         except (OSError, sqlite3.Error) as error:
             record_error(self.operation, error)
             status.setText(f"{self.operation}. {describe_error(error)}")
-        except (KeyError, TypeError, ValueError, AttributeError):
+        except (KeyError, TypeError, ValueError, AttributeError) as error:
+            record_error(self.operation, error)
             status.setText("La respuesta del servicio no tiene el formato esperado.")
         finally:
             if page_loading and not (self.timer.isActive() and self.operation_page_loading):
@@ -2231,7 +2248,12 @@ class Window(QWidget):
             self.status.setText("La búsqueda ya está en Solicitudes.")
             return
         name = f"{title(item)} · {marker}" if marker else title(item)
-        self.manual_requests[key] = {"name": name, "state": "Buscando en aMule…", "future": self.manual_executor.submit(find)}
+        season, number = episode or (None, None)
+        reference = {"mode": "manual", "kind": item["media_type"], "tmdb_id": item["id"],
+                     "season": season, "episode": number}
+        record_request("searching", **reference)
+        self.manual_requests[key] = {"name": name, "state": "Buscando en aMule…", "log_ref": reference,
+                                     "future": self.manual_executor.submit(find)}
         self.status.setText("Búsqueda en segundo plano. Puedes seguirla en Solicitudes.")
 
     def confirm_download(self, result, request_key=None):
@@ -2258,6 +2280,14 @@ class Window(QWidget):
             self.enqueue(mule, choices.currentData(), item, episode, request_key)
 
     def enqueue(self, mule, row, item, episode, request_key=None):
+        def enqueue_selected():
+            try:
+                return self.organizer.enqueue(mule, row, item, episode)
+            except (ServiceError, OSError, sqlite3.Error, KeyError, TypeError, ValueError) as error:
+                record_request("queue_error", mode="manual", tmdb_id=item["id"],
+                               file_hash=row["hash"].lower(), error_type=type(error).__name__)
+                raise
+
         def finish(result):
             if request_key is not None:
                 self.manual_requests[request_key].update(state="Enviada a aMule", result=None, hash=row["hash"].lower())
@@ -2266,7 +2296,7 @@ class Window(QWidget):
 
         self.run(
             "Enviando el archivo a aMule…",
-            lambda: self.organizer.enqueue(mule, row, item, episode),
+            enqueue_selected,
             finish,
         )
 
@@ -2402,6 +2432,7 @@ if __name__ == "__main__":
     )
     application = QApplication(sys.argv)
     application.setApplicationVersion(VERSION)
+    sys.excepthook = report_unhandled_error
     window = Window()
     signal.signal(signal.SIGINT, lambda _signal, _frame: QTimer.singleShot(0, window.close))
     window.showMaximized()

@@ -4,6 +4,7 @@ from PySide6.QtWidgets import (
     QListWidget, QListWidgetItem, QPushButton, QScrollArea, QSpinBox, QVBoxLayout, QWidget,
 )
 
+from diagnostics import record_error
 from discover_catalog import DiscoverCatalog, PERSON_ROLES
 from discover_motion import LOADING_ROLE
 from library_metadata import library_filter_options
@@ -240,6 +241,7 @@ class DiscoverView(QObject):
             try:
                 value = future.result()
             except (ServiceError, OSError, ValueError, KeyError) as error:
+                record_error("Consulta de Descubrir", error)
                 if self.active():
                     self.window.status.setText(str(error))
                     if on_error:

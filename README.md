@@ -93,7 +93,12 @@ Al iniciar, MuleHub revisa aMule y escanea la biblioteca en paralelo. **Solicitu
 
 Los vídeos descargados directamente en aMule aparecen como **Completa · Sin asignar** mientras aMule los conserve en su lista de descargas. Selecciona uno y pulsa **Escanear fichero** para buscar su título en TMDB. Si eliges una serie, confirma temporada y episodio. MuleHub renombra el archivo y lo mueve a la carpeta de películas o de series configurada en Ajustes.
 
-Los fallos de acceso y traslado se registran en `%LOCALAPPDATA%\MuleHub\mulehub.log`. Si MuleHub no puede escribir en esa carpeta, envía el diagnóstico a la terminal desde la que se inició.
+MuleHub reinicia dos registros al arrancar en `%LOCALAPPDATA%\MuleHub`. Ambos contienen solo los eventos de la sesión más reciente.
+
+- `mulehub.log` registra errores de la aplicación con información técnica.
+- `mulehub-solicitudes.log` registra búsquedas manuales y automáticas, resultados, cambios de estado de las descargas, sustituciones y traslados a la biblioteca. Los avances observados al actualizar Solicitudes se agrupan en tramos de 5 puntos porcentuales.
+
+Los registros omiten credenciales, URLs y rutas de los archivos multimedia. Si MuleHub no puede escribir en esa carpeta, envía el diagnóstico a la terminal desde la que se inició.
 
 La ficha de película reúne la imagen panorámica, el póster, el resumen, el reparto y las recomendaciones, según los datos disponibles en TMDB. Desde la cabecera puedes buscar el archivo en aMule. En las fichas de películas y series, **Ver tráiler** abre el reproductor de YouTube dentro de MuleHub y empieza a reproducir el vídeo. Haz clic fuera del panel o pulsa **Esc** para cerrarlo.
 

@@ -1,24 +1,49 @@
 import errno
+import json
 import logging
 import sqlite3
-from logging.handlers import RotatingFileHandler
+import sys
+from pathlib import Path
 
 
 logger = logging.getLogger("mulehub")
+requests_logger = logging.getLogger("mulehub.requests")
+requests_logger.propagate = False
 
 
 def configure_diagnostics(directory):
     if logger.handlers:
         return
-    try:
-        directory.mkdir(parents=True, exist_ok=True)
-        handler = RotatingFileHandler(directory / "mulehub.log", maxBytes=256_000, backupCount=1, encoding="utf-8")
-    except OSError:
-        handler = logging.StreamHandler()
-    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
-    logger.addHandler(handler)
-    logger.setLevel(logging.WARNING)
-    logger.propagate = False
+    formatter = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
+    for channel, filename, level in (
+        (logger, "mulehub.log", logging.WARNING),
+        (requests_logger, "mulehub-solicitudes.log", logging.INFO),
+    ):
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            handler = logging.FileHandler(directory / filename, mode="w", encoding="utf-8")
+        except OSError:
+            handler = logging.StreamHandler()
+        handler.setFormatter(formatter)
+        channel.addHandler(handler)
+        channel.setLevel(level)
+        channel.propagate = False
+
+
+def record_request(event, **fields):
+    # Los eventos usan identificadores y estados. Se omiten URLs, rutas, nombres de archivo y credenciales.
+    requests_logger.info("%s %s", event, json.dumps(
+        {key: value for key, value in fields.items() if value is not None}, ensure_ascii=False,
+    ))
+
+
+def report_unhandled_error(error_type, error, traceback):
+    frame = traceback
+    while frame and frame.tb_next:
+        frame = frame.tb_next
+    location = f"{Path(frame.tb_frame.f_code.co_filename).name}:{frame.tb_lineno}" if frame else ""
+    record_error(f"Error no controlado {location}".strip(), error)
+    sys.__excepthook__(error_type, error, traceback)
 
 
 def describe_error(error):

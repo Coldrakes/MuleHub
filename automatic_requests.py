@@ -8,12 +8,19 @@ from queue import SimpleQueue
 from threading import Event
 from uuid import uuid4
 
-from diagnostics import describe_error, record_error
+from diagnostics import describe_error, record_error, record_request
 from library import identify, published_episodes, published_season
 from services import Catalog, Mule, OperationCancelled, ServiceError, normalize, title, titles, year
 
 
 ITEM_FIELDS = ("id", "media_type", "title", "name", "original_title", "original_name", "release_date", "first_air_date")
+
+
+def log_automatic_request(event, job, **fields):
+    record_request(event, mode="automatic", request_id=job["id"], kind=job["kind"],
+                   tmdb_id=job["tmdb_id"], scope=job["scope"],
+                   season=job["season"] if job["season"] >= 0 else None,
+                   episode=job["episode"] if job["episode"] >= 0 else None, **fields)
 
 
 class AutomaticRequests:
@@ -55,7 +62,11 @@ class AutomaticRequests:
         server = url.rstrip("/")
         season = -1 if season is None else season
         with closing(self.connect()) as connection, connection:
-            return self.insert(connection, server, snapshot, scope, season, number)
+            added = self.insert(connection, server, snapshot, scope, season, number)
+        record_request("registered" if added else "duplicate", mode="automatic", kind=item["media_type"],
+                       tmdb_id=item["id"], scope=scope, season=season if season >= 0 else None,
+                       episode=number if number >= 0 else None)
+        return added
 
     def insert(self, connection, server, item, scope, season, episode):
         change = connection.execute(
@@ -86,7 +97,8 @@ class AutomaticRequests:
         url = preferences.mule_url
         with closing(self.connect()) as connection:
             tracked = connection.execute(
-                "SELECT id, hash FROM requests WHERE server=? AND state='queued'", (url.rstrip("/"),),
+                "SELECT id, hash, kind, tmdb_id, scope, season, episode FROM requests WHERE server=? AND state='queued'",
+                (url.rstrip("/"),),
             ).fetchall()
         if not tracked:
             return
@@ -105,6 +117,7 @@ class AutomaticRequests:
                     "SELECT 1 FROM requests WHERE id=? AND hash=? AND state='queued'", (job["id"], job["hash"]),
                 ).fetchone():
                     self.remove(connection, job["id"])
+                    log_automatic_request("download_completed", job, file_hash=job["hash"])
 
     def remove(self, connection, request_id):
         connection.execute("DELETE FROM replacements WHERE request_id=?", (request_id,))
@@ -359,6 +372,7 @@ class AutomaticRequests:
                 "UPDATE requests SET hash=?, state='queued', note=? WHERE id=?",
                 (candidate, "Archivo alternativo añadido a aMule.", job["id"]),
             )
+        log_automatic_request("download_replaced", job, file_hash=candidate, previous_hash=job["hash"])
 
     def process(self, preferences, inventory):
         server = preferences.mule_url.rstrip("/")
@@ -370,6 +384,7 @@ class AutomaticRequests:
             if job is None:
                 return False
             connection.execute("UPDATE requests SET state='working', note='' WHERE id=?", (job["id"],))
+        log_automatic_request("searching" if job["scope"] == "item" else "expanding", job)
         try:
             item = json.loads(job["item"])
             if job["scope"] != "item":
@@ -379,15 +394,17 @@ class AutomaticRequests:
                 if state == "finished":
                     with closing(self.connect()) as connection, connection:
                         self.remove(connection, job["id"])
+                    log_automatic_request("finished", job, reason=note)
                 else:
                     self.update(job, state, note)
         except OperationCancelled:
+            log_automatic_request("cancelled", job)
             return False
         except ServiceError as error:
+            record_error("Solicitud automática", error)
             if error.status in (0, 429, 500, 502, 503, 504):
                 self.update(job, "pending", f"{error} Pendiente de reintento.")
                 return False
-            record_error("Solicitud automática", error)
             self.update(job, "error", str(error))
         except (OSError, sqlite3.Error, KeyError, TypeError, ValueError) as error:
             record_error("Solicitud automática", error)
@@ -423,6 +440,7 @@ class AutomaticRequests:
         else:
             summary = "TMDB no devuelve episodios emitidos."
         self.notices.put(f"{title(item)} · {scope}\n{summary}")
+        log_automatic_request("expanded", job, scheduled=added, published=len(episodes))
 
     def search(self, preferences, inventory, job, item):
         episode = (job["season"], job["episode"]) if job["episode"] >= 0 else None
@@ -431,7 +449,7 @@ class AutomaticRequests:
         if any((episode is None or (entry.season, entry.episode) == episode) and entry.path.is_file()
                for entry in matches):
             self.notices.put(f"{name} ya está en la biblioteca.")
-            return "finished", ""
+            return "finished", "in_library"
         mule = Mule(preferences.mule_url, preferences.mule_password, self.closed)
         transfers = mule.downloads_with_connectivity()
         queued = {row["hash"].lower(): row for row in transfers if row.get("status") != "completed"}
@@ -440,7 +458,7 @@ class AutomaticRequests:
             self.notices.put(f"{name} ya está en la cola de aMule.")
             if match["hash"].lower() == job["hash"]:
                 return "queued", ""
-            return "finished", ""
+            return "finished", "already_queued"
         with closing(self.connect()) as connection:
             excluded = {row[0] for row in connection.execute(
                 "SELECT blocked_hash FROM replacements WHERE request_id=? AND removed=1", (job["id"],),
@@ -456,9 +474,9 @@ class AutomaticRequests:
         file_hash = best["hash"].lower()
         if file_hash in queued:
             self.notices.put(f"{name} ya está en aMule.")
-            return "finished", ""
+            return "finished", "already_queued"
         if self.closed.is_set():
-            return "finished", ""
+            return "finished", "cancelled"
         with closing(self.connect()) as connection, connection:
             connection.execute("UPDATE requests SET hash=? WHERE id=?", (file_hash, job["id"]))
         self.organizer.enqueue(mule, best, item, episode)
@@ -467,3 +485,4 @@ class AutomaticRequests:
     def update(self, job, state, note):
         with closing(self.connect()) as connection, connection:
             connection.execute("UPDATE requests SET state=?, note=? WHERE id=?", (state, note, job["id"]))
+        log_automatic_request(state, job)

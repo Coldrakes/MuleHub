@@ -12,7 +12,7 @@ from queue import SimpleQueue
 from tempfile import NamedTemporaryFile
 from urllib.parse import urlsplit
 
-from diagnostics import describe_error, record_error
+from diagnostics import describe_error, record_error, record_request
 from library import LibraryEntry, LibraryScan, scan_libraries
 from services import Mule, OperationCancelled, ServiceError, VIDEO_EXTENSIONS, check_cancelled, title, video_resolution, year
 
@@ -139,8 +139,12 @@ class Organizer:
     def enqueue(self, mule, row, item, episode):
         server = mule.base
         file_hash = row["hash"].lower()
+        season, number = episode or (None, None)
+        reference = {"file_hash": file_hash, "kind": item["media_type"], "tmdb_id": item.get("id"),
+                     "season": season, "episode": number}
         if not local_server(server):
             mule.download(file_hash, row.get("ecid"))
+            record_request("download_queued", **reference)
             return
         with closing(self.connect()) as connection, connection:
             connection.execute(
@@ -163,6 +167,7 @@ class Organizer:
                 "UPDATE transfers SET accepted=1, moved='', problem='' WHERE server=? AND hash=?",
                 (server, file_hash),
             )
+        record_request("download_queued", **reference)
 
     def accepted(self, server, file_hash):
         if not self.database.is_file():
@@ -225,6 +230,9 @@ class Organizer:
             )
             if not change.rowcount:
                 raise ServiceError("El archivo ya está asignado a la biblioteca.")
+        season, number = episode or (None, None)
+        record_request("download_assigned", file_hash=digest, kind=item["media_type"], tmdb_id=item.get("id"),
+                       season=season, episode=number)
 
     def organize(self, preferences):
         url = preferences.mule_url
@@ -286,6 +294,7 @@ class Organizer:
                     continue
                 if info.get("hash", "").lower() != file_hash:
                     continue
+                record_request("moving_to_library", file_hash=file_hash, tmdb_id=job["tmdb_id"])
                 # El bloqueo de archivo coordina los traslados sin retener una transacción SQLite durante la copia.
                 destination = self.organize_file(path, job, info)
                 with closing(self.connect()) as connection, connection:
@@ -294,6 +303,7 @@ class Organizer:
                         (str(destination), server, file_hash),
                     )
                 moved.append(destination.name)
+                record_request("moved_to_library", file_hash=file_hash, tmdb_id=job["tmdb_id"])
                 self.incorporated.put((server, file_hash, path, LibraryEntry(
                     job["kind"], job["title"], destination, job["year"], job["season"],
                     job["episode"], video_resolution(destination.stem), job["tmdb_id"],
@@ -304,6 +314,8 @@ class Organizer:
                 message = str(error) if isinstance(error, ServiceError) else describe_error(error)
                 if message != job["problem"]:
                     record_error("Traslado a la biblioteca", error)
+                    record_request("move_error", file_hash=file_hash, tmdb_id=job["tmdb_id"],
+                                   error_type=type(error).__name__)
                     with closing(self.connect()) as connection, connection:
                         connection.execute(
                             "UPDATE transfers SET problem=? WHERE server=? AND hash=?", (message, server, file_hash),
