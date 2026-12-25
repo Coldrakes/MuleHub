@@ -2,7 +2,8 @@ import json
 import os
 import re
 import stat
-from dataclasses import asdict, dataclass
+from time import monotonic
+from dataclasses import asdict, dataclass, field
 from datetime import date
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -39,6 +40,9 @@ class LibraryEntry:
 class LibraryScan:
     entries: list[LibraryEntry]
     unreadable: int
+    unavailable_roots: tuple[str, ...] = ()
+    folders: dict[str, tuple[int, tuple[str, ...]]] = field(default_factory=dict)
+    unavailable_folders: tuple[str, ...] = ()
 
 
 def load_library_index(path, locations):
@@ -58,7 +62,20 @@ def load_library_index(path, locations):
         entries.append(entry)
     if type(data["unreadable"]) is not int or data["unreadable"] < 0:
         raise ValueError("Recuento inválido en el índice de la biblioteca.")
-    return LibraryScan(entries, data["unreadable"])
+    unavailable = data.get("unavailable_roots", [])
+    if not isinstance(unavailable, list) or not all(isinstance(root, str) for root in unavailable):
+        raise ValueError("Carpetas inaccesibles inválidas en el índice.")
+    folders = {}
+    for folder, (stamp, children) in data.get("folders", {}).items():
+        if (type(stamp) is not int or not isinstance(children, list)
+                or any(not isinstance(child, str) or Path(child).name != child
+                       or child in {"", ".", ".."} for child in children)):
+            raise ValueError("Subcarpetas inválidas en el índice.")
+        folders[folder] = stamp, tuple(children)
+    failed_folders = data.get("unavailable_folders", [])
+    if not isinstance(failed_folders, list) or not all(isinstance(folder, str) for folder in failed_folders):
+        raise ValueError("Subcarpetas inaccesibles inválidas en el índice.")
+    return LibraryScan(entries, data["unreadable"], tuple(unavailable), folders, tuple(failed_folders))
 
 
 def save_library_index(path, locations, scan):
@@ -67,6 +84,9 @@ def save_library_index(path, locations, scan):
         "locations": locations,
         "entries": [{**asdict(entry), "path": str(entry.path)} for entry in scan.entries],
         "unreadable": scan.unreadable,
+        "unavailable_roots": scan.unavailable_roots,
+        "folders": scan.folders,
+        "unavailable_folders": scan.unavailable_folders,
     }
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
@@ -219,68 +239,137 @@ def identify(path, folders, root_name="", kind=""):
     return LibraryEntry("movie", title, path, year, resolution=resolution)
 
 
-def scan_library(directory, kind="", stop_event=None):
+def scan_library(directory, kind="", stop_event=None, report_progress=None, *,
+                 previous_folders=None, previous_by_folder=None):
     check_cancelled(stop_event)
     try:
-        root = Path(directory).expanduser().resolve(strict=True)
-        if not root.is_dir():
-            raise OSError
+        # La enumeración comprueba el acceso, sin resolver previamente cada componente UNC.
+        root = Path(os.path.abspath(Path(directory).expanduser()))
     except (OSError, ValueError, RuntimeError):
         raise ServiceError("La carpeta de la biblioteca no existe o no es accesible.") from None
 
     entries = []
     errors = []
-    for folder, subfolders, filenames in os.walk(root, onerror=errors.append):
+    folder_index = {}
+    failed_folders = set()
+    previous_folders = previous_folders or {}
+    previous_by_folder = previous_by_folder or {}
+    pending = [root]
+    folders_visited = 0
+    next_report = 0.0
+    while pending:
         check_cancelled(stop_event)
-        current = Path(folder)
-        for name in subfolders[:]:
-            if normalize(name) in IGNORED_FOLDERS:
-                subfolders.remove(name)
-                continue
-            try:
-                attributes = (current / name).lstat()
-                if stat.S_ISLNK(attributes.st_mode) or getattr(attributes, "st_reparse_tag", 0) == stat.IO_REPARSE_TAG_MOUNT_POINT:
-                    subfolders.remove(name)
-            except OSError as error:
-                errors.append(error)
-                subfolders.remove(name)
+        current = pending.pop()
+        folders_visited += 1
         folders = current.relative_to(root).parts
-        for filename in filenames:
-            check_cancelled(stop_event)
-            path = current / filename
-            if path.suffix.casefold() not in VIDEO_EXTENSIONS:
-                continue
+        if report_progress and monotonic() >= next_report:
+            report_progress(folders_visited, len(entries))
+            next_report = monotonic() + .2
+        check_cancelled(stop_event)
+        try:
             try:
-                if path.is_symlink():
-                    continue
-            except OSError as error:
-                errors.append(error)
+                attributes = current.stat(follow_symlinks=current == root)
+            except OSError:
+                if current != root:
+                    raise
+                attributes = None
+            if current != root and (stat.S_ISLNK(attributes.st_mode)
+                    or getattr(attributes, "st_reparse_tag", 0) == stat.IO_REPARSE_TAG_MOUNT_POINT):
                 continue
-            entry = identify(path, folders, root.name, kind)
-            if entry is not None:
-                entries.append(entry)
-    if any(error.filename and Path(error.filename) == root for error in errors):
-        raise ServiceError("No se pudo leer la carpeta de la biblioteca.")
+            stamp = attributes.st_mtime_ns if attributes is not None else None
+            cached = previous_folders.get(str(current))
+            if cached and cached[0] == stamp:
+                children = cached[1]
+                pending.extend(current / name for name in children)
+                entries.extend(previous_by_folder.get(current, ()))
+                folder_index[str(current)] = cached
+                continue
+            children = []
+            listing_incomplete = False
+            with os.scandir(current) as listing:
+                for member in listing:
+                    check_cancelled(stop_event)
+                    try:
+                        if member.is_symlink():
+                            continue
+                        if member.is_dir(follow_symlinks=False):
+                            if member.name.casefold() == ".mulehub" or normalize(member.name) in IGNORED_FOLDERS:
+                                continue
+                            if hasattr(member, "is_junction"):
+                                junction = member.is_junction()
+                            else:
+                                attributes = member.stat(follow_symlinks=False)
+                                junction = getattr(attributes, "st_reparse_tag", 0) == stat.IO_REPARSE_TAG_MOUNT_POINT
+                            if not junction:
+                                pending.append(current / member.name)
+                                children.append(member.name)
+                        elif Path(member.name).suffix.casefold() in VIDEO_EXTENSIONS:
+                            entry = identify(current / member.name, folders, root.name, kind)
+                            if entry is not None:
+                                entries.append(entry)
+                    except OSError as error:
+                        errors.append(error)
+                        failed_folders.add(str(current / member.name))
+                        listing_incomplete = True
+            if stamp is not None and not listing_incomplete:
+                folder_index[str(current)] = stamp, tuple(sorted(children))
+        except OSError as error:
+            if current == root:
+                raise ServiceError("No se pudo leer la carpeta de la biblioteca.") from None
+            errors.append(error)
+            failed_folders.add(str(current))
+    check_cancelled(stop_event)
     entries.sort(key=lambda entry: (
         normalize(entry.title), entry.year, entry.season or 0, entry.episode or 0, str(entry.path).casefold(),
     ))
-    return LibraryScan(entries, len(errors))
+    if report_progress:
+        report_progress(folders_visited, len(entries))
+    return LibraryScan(entries, len(errors), folders=folder_index,
+                       unavailable_folders=tuple(sorted(failed_folders)))
 
 
-def scan_libraries(locations, stop_event=None):
+def scan_libraries(locations, stop_event=None, previous_entries=(), report_progress=None, *,
+                   previous_folders=None, incremental=False):
     entries = {}
     errors = 0
-    for path, kind in locations:
+    unavailable = []
+    folder_index = {}
+    failed_folders = set()
+    previous_folders = previous_folders or {}
+    previous_by_folder = {}
+    if incremental:
+        for entry in previous_entries:
+            previous_by_folder.setdefault(entry.path.parent, []).append(entry)
+    for index, (path, kind) in enumerate(locations, 1):
+        def report(folders, files):
+            report_progress(index, len(locations), folders, files)
+
+        if report_progress:
+            report(0, 0)
         try:
-            result = scan_library(path, kind, stop_event)
+            result = scan_library(
+                path, kind, stop_event, report if report_progress else None,
+                previous_folders=previous_folders if incremental else None,
+                previous_by_folder=previous_by_folder,
+            )
         except OperationCancelled:
             raise
         except ServiceError:
-            errors += 1
-            continue
+            result = LibraryScan([], 1)
         errors += result.unreadable
+        if result.unreadable:
+            unavailable.append(path)
+            failed = {Path(folder) for folder in result.unavailable_folders}
+            if not failed:
+                failed.add(Path(os.path.abspath(Path(path).expanduser())))
+            failed_folders.update(map(str, failed))
+            for entry in previous_entries:
+                if ((not kind or entry.kind in (kind, "unknown"))
+                        and any(entry.path.is_relative_to(folder) for folder in failed)):
+                    entries.setdefault(entry.path, entry)
+        folder_index.update(result.folders)
         for entry in result.entries:
             previous = entries.get(entry.path)
-            if previous is None or previous.kind == "unknown":
+            if previous is None or previous.kind in (entry.kind, "unknown"):
                 entries[entry.path] = entry
-    return LibraryScan(list(entries.values()), errors)
+    return LibraryScan(list(entries.values()), errors, tuple(unavailable), folder_index, tuple(sorted(failed_folders)))

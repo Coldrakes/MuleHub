@@ -1,7 +1,9 @@
-from PySide6.QtCore import QLocale, QObject, QSignalBlocker, Qt, QTimer
+from datetime import date
+
+from PySide6.QtCore import QLocale, QObject, QPoint, QSignalBlocker, Qt, QTimer
 from PySide6.QtWidgets import (
-    QButtonGroup, QComboBox, QDoubleSpinBox, QFormLayout, QHBoxLayout, QLabel,
-    QListWidget, QListWidgetItem, QPushButton, QScrollArea, QSpinBox, QVBoxLayout, QWidget,
+    QButtonGroup, QCheckBox, QComboBox, QFormLayout, QHBoxLayout, QLabel,
+    QMenu, QPushButton, QScrollArea, QVBoxLayout, QWidget, QWidgetAction,
 )
 
 from diagnostics import record_error
@@ -9,6 +11,113 @@ from discover_catalog import DiscoverCatalog, PERSON_ROLES
 from discover_motion import LOADING_ROLE
 from library_metadata import library_filter_options
 from services import ServiceError, title, year
+
+
+COMBINED_TV_GENRE_NAMES = {
+    10759: "Acción y aventura",
+    10765: "Ciencia ficción y fantasía",
+    10768: "Guerra y política",
+}
+
+
+class GenreComboBox(QComboBox):
+    def __init__(self):
+        super().__init__()
+        self.addItem("Cualquier género")
+        self.setAccessibleName("Seleccionar géneros")
+        self.menu = QMenu(self)
+
+    def showPopup(self):
+        self.menu.setMinimumWidth(self.width())
+        self.menu.popup(self.mapToGlobal(QPoint(0, self.height())))
+
+
+class GenrePicker(QWidget):
+    def __init__(self):
+        super().__init__()
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        header = QHBoxLayout()
+        self.trigger = GenreComboBox()
+        self.clear = QPushButton("×")
+        self.clear.setAccessibleName("Quitar todos los géneros")
+        self.clear.setToolTip("Quitar todos los géneros")
+        self.clear.clicked.connect(self.clear_selection)
+        header.addWidget(self.trigger, 1)
+        header.addWidget(self.clear)
+        layout.addLayout(header)
+        self.chips = QVBoxLayout()
+        self.chips.setSpacing(4)
+        layout.addLayout(self.chips)
+        self.options = {}
+        self.refresh_chips()
+
+    def populate(self, genres, selected):
+        self.trigger.menu.clear()
+        self.options.clear()
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setMinimumWidth(220)
+        scroll.setFixedHeight(min(260, max(44, len(genres) * 32)))
+        choices = QWidget()
+        layout = QVBoxLayout(choices)
+        for genre in genres:
+            key = str(genre["id"])
+            name = COMBINED_TV_GENRE_NAMES.get(int(key), genre["name"])
+            option = QCheckBox(name.replace("&", "&&"))
+            option.setChecked(key in selected)
+            option.toggled.connect(self.refresh_chips)
+            self.options[key] = option
+            layout.addWidget(option)
+        layout.addStretch()
+        scroll.setWidget(choices)
+        action = QWidgetAction(self.trigger.menu)
+        action.setDefaultWidget(scroll)
+        self.trigger.menu.addAction(action)
+        self.trigger.setEnabled(bool(genres))
+        self.refresh_chips()
+
+    def selected(self):
+        return [key for key, option in self.options.items() if option.isChecked()]
+
+    def clear_selection(self):
+        for option in self.options.values():
+            with QSignalBlocker(option):
+                option.setChecked(False)
+        self.refresh_chips()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if event.oldSize().width() != event.size().width():
+            self.refresh_chips()
+
+    def refresh_chips(self):
+        while self.chips.count():
+            row = self.chips.takeAt(0).layout()
+            while row.count():
+                widget = row.takeAt(0).widget()
+                if widget:
+                    widget.hide()
+                    widget.deleteLater()
+        selected = self.selected()
+        self.trigger.setItemText(0, "Elegir géneros" if selected else "Cualquier género")
+        self.clear.setVisible(bool(selected))
+        row = None
+        used = 0
+        for key in selected:
+            option = self.options[key]
+            chip = QPushButton(f"{option.text()}  ×")
+            chip.setAccessibleName(f"Quitar {option.text().replace('&&', '&')}")
+            chip.clicked.connect(lambda _checked, checkbox=option: checkbox.setChecked(False))
+            width = chip.sizeHint().width() + 4
+            if row is None or used + width > self.width():
+                row = QHBoxLayout()
+                row.setSpacing(4)
+                self.chips.addLayout(row)
+                row.addStretch()
+                used = 0
+            row.insertWidget(row.count() - 1, chip)
+            used += width
 
 
 class DiscoverFilters(QScrollArea):
@@ -31,25 +140,18 @@ class DiscoverFilters(QScrollArea):
         layout.addLayout(header)
         fields = QFormLayout()
         fields.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
-        self.genres = QListWidget()
-        self.genres.setAccessibleName("Géneros")
-        self.genres.setFixedHeight(146)
-        self.year = QSpinBox()
-        self.year.setRange(999, 9999)
-        self.year.setSpecialValueText("Cualquier año")
-        self.rating = QDoubleSpinBox()
-        self.rating.setRange(0, 10)
-        self.rating.setDecimals(1)
-        self.rating.setSingleStep(.1)
-        self.rating.setSpecialValueText("Cualquier valoración")
+        self.genres = GenrePicker()
+        self.year = QComboBox()
+        self.year.setAccessibleName("Año de estreno")
         self.audio = QComboBox()
         self.country = QComboBox()
         self.order = QComboBox()
         for value, text in (("popularity", "Popularidad"), ("rating", "Valoración"),
+                            ("votes", "Número de votos"),
                             ("date", "Fecha de estreno"), ("title", "Título")):
             self.order.addItem(text, value)
         for name, field in (("Géneros", self.genres), ("Año de estreno", self.year),
-                            ("Valoración mínima", self.rating), ("Idioma original", self.audio),
+                            ("Idioma original", self.audio),
                             ("País de origen", self.country), ("Ordenar por", self.order)):
             fields.addRow(name, field)
         layout.addLayout(fields)
@@ -62,13 +164,7 @@ class DiscoverFilters(QScrollArea):
         self.hide()
 
     def populate(self, metadata, values):
-        self.genres.clear()
-        genres = values.get("genre", "").split("|")
-        for genre in metadata["genres"]:
-            item = QListWidgetItem(genre["name"])
-            item.setData(Qt.ItemDataRole.UserRole, str(genre["id"]))
-            item.setCheckState(Qt.CheckState.Checked if str(genre["id"]) in genres else Qt.CheckState.Unchecked)
-            self.genres.addItem(item)
+        self.genres.populate(metadata["genres"], set(values.get("genre", "").split("|")))
         for field, key, label, rows, code in (
             (self.audio, "audio", "Cualquier idioma", metadata["languages"], "iso_639_1"),
             (self.country, "country", "Cualquier país", metadata["countries"], "iso_3166_1"),
@@ -83,18 +179,19 @@ class DiscoverFilters(QScrollArea):
             for name, value in sorted(names):
                 field.addItem(name, value)
             field.setCurrentIndex(max(0, field.findData(values.get(key, ""))))
-        self.year.setValue(int(values.get("year", 999)))
-        self.rating.setValue(float(values.get("rating", 0)))
+        selected_year = values.get("year", "")
+        self.year.clear()
+        self.year.addItem("Cualquier año", "")
+        for release_year in range(date.today().year, 1873, -1):
+            self.year.addItem(str(release_year), str(release_year))
+        self.year.setCurrentIndex(max(0, self.year.findData(selected_year)))
         self.order.setCurrentIndex(max(0, self.order.findData(values.get("sort", "popularity"))))
 
     def values(self, default_sort="popularity"):
-        selected = [self.genres.item(index) for index in range(self.genres.count())]
         order = self.order.currentData()
         fields = {
-            "genre": "|".join(item.data(Qt.ItemDataRole.UserRole) for item in selected
-                              if item.checkState() == Qt.CheckState.Checked),
-            "year": str(self.year.value()) if self.year.value() > 999 else "",
-            "rating": str(self.rating.value()) if self.rating.value() else "",
+            "genre": "|".join(self.genres.selected()),
+            "year": self.year.currentData(),
             "audio": self.audio.currentData(), "country": self.country.currentData(),
             "sort": order if order != default_sort else "",
         }
@@ -225,11 +322,17 @@ class DiscoverView(QObject):
         self.loading_motion.start()
 
     def animate_loading(self):
-        views = (*self.window.shelves, self.window.results)
-        for view in views:
+        for view in self.window.shelves:
             first = view.item(0)
             if view.isVisible() and first and first.data(LOADING_ROLE):
                 view.viewport().update()
+        if "results" in self.jobs and self.window.results.isVisible():
+            self.window.results.viewport().update()
+
+    def remove_result_placeholders(self):
+        view = self.window.results
+        while view.count() and view.item(view.count() - 1).data(LOADING_ROLE):
+            view.takeItem(view.count() - 1)
 
     def update(self):
         for key, (future, callback, on_error) in tuple(self.jobs.items()):
@@ -248,8 +351,7 @@ class DiscoverView(QObject):
                         on_error()
                     if key == "results":
                         self.auto_paused = True
-                        if self.result_page == 1:
-                            self.window.results.clear()
+                        self.remove_result_placeholders()
                         self.more.setText("Reintentar")
                         self.more.show()
                 continue
@@ -283,59 +385,20 @@ class DiscoverView(QObject):
             heading = f"{label} dirigidas por {self.person_name}"
         elif self.person_name:
             heading = f"{label} de {self.person_name}"
-        else:
+        elif self.term or self.filters:
             heading = "Resultados de búsqueda"
+        else:
+            heading = f"{label} populares"
         self.window.results_heading.setText(heading)
-        if self.term or self.filters:
-            self.entries.clear()
-            self.result_page = 1
-            self.empty_pages = 0
-            self.auto_paused = False
-            self.window.results.clear()
-            self.window.style_discover_cards(self.window.results)
-            self.window.pages.setCurrentWidget(self.window.search_page)
-            self.has_more = True
-            self.load_more()
-            return
-        self.window.pages.setCurrentWidget(self.window.catalog_page)
-        kind = self.media
-        catalog = self.catalog
-        if ("discover", kind) in self.window.catalog_pages:
-            self.window.render_shelves(self.window.catalog_pages["discover", kind], discover=True)
-            return
-        self.window.render_shelves([], discover=True)
-        self.window.add_discover_placeholder()
-        self.window.status.setText("Cargando catálogo de TMDB…")
-        def failed():
-            status = self.window.status.text()
-            self.window.render_shelves([], discover=True)
-            self.window.status.setText(status)
-
-        self.submit("sections", lambda: catalog.sections(kind), lambda sections: self.load_shelves(kind, sections), failed)
-
-    def load_shelves(self, kind, sections):
-        catalog = self.catalog
-        self.window.render_shelves([], discover=True)
-        rows = {}
-        for section, label in sections:
-            view = self.window.add_discover_shelf(label)
-            self.window.add_discover_placeholder(view)
-
-            def loaded(items, key=section, target=view):
-                rows[key] = [{**item, "media_type": kind} for item in items]
-                target.clear()
-                self.window.fill_cards(target, rows[key])
-                if len(rows) == len(sections):
-                    self.window.catalog_pages["discover", kind] = [(name, rows[key]) for key, name in sections]
-                    self.window.status.clear()
-
-            def unavailable(target=view):
-                target.clear()
-                item = QListWidgetItem("Categoría no disponible")
-                item.setFlags(Qt.ItemFlag.NoItemFlags)
-                target.addItem(item)
-
-            self.submit(f"shelf-{section}", lambda key=section: catalog.shelf(kind, key), loaded, unavailable)
+        self.entries.clear()
+        self.result_page = 1
+        self.empty_pages = 0
+        self.auto_paused = False
+        self.window.results.clear()
+        self.window.style_discover_cards(self.window.results)
+        self.window.pages.setCurrentWidget(self.window.search_page)
+        self.has_more = True
+        self.load_more()
 
     def can_load_more(self):
         return (self.active() and self.window.pages.currentWidget() == self.window.search_page
@@ -351,13 +414,15 @@ class DiscoverView(QObject):
         rows = max(1, (view.viewport().height() + cell.height() - 1) // cell.height())
         if len(self.entries) < max(21, columns * rows):
             self.load_more()
+        else:
+            self.load_at_scroll_edge(view.verticalScrollBar().value())
 
     def load_at_scroll_edge(self, value):
         if not self.can_load_more() or self.auto_paused:
             return
         view = self.window.results
         maximum = view.verticalScrollBar().maximum()
-        if maximum and value >= maximum - view.gridSize().height() // 2:
+        if maximum and value >= maximum - view.viewport().height():
             self.load_more()
 
     def load_more(self):
@@ -369,56 +434,62 @@ class DiscoverView(QObject):
         kind, catalog = self.media, self.catalog
         query = {"q": self.term, "page": str(self.result_page), **self.filters}
         self.more.hide()
-        self.window.status.setText("Buscando títulos en TMDB…")
-        if self.result_page == 1:
-            self.window.results.clear()
-            self.window.add_discover_placeholder(self.window.results)
-
+        self.window.status.setText("Buscando títulos en TMDB…" if self.term or self.filters
+                                   else "Cargando títulos populares de TMDB…")
         def loaded(payload):
-            previous_count = len(self.entries)
+            added = []
             for item in payload["results"]:
-                self.entries[item["id"]] = {**item, "media_type": kind}
-            values = list(self.entries.values())
-            if self.term:
-                order = self.filters.get("sort", "popularity")
-                key = {"date": "release_date" if kind == "movie" else "first_air_date",
-                       "rating": "vote_average", "popularity": "popularity"}.get(order)
-                values.sort(key=(lambda item: title(item).casefold()) if order == "title"
-                            else (lambda item: item.get(key) or ("" if order == "date" else 0)),
-                            reverse=order != "title")
+                if item["id"] not in self.entries:
+                    entry = {**item, "media_type": kind}
+                    self.entries[item["id"]] = entry
+                    added.append(entry)
             view = self.window.results
             scroll = view.verticalScrollBar()
             position = scroll.value()
             with QSignalBlocker(scroll):
-                view.setUpdatesEnabled(False)
-                try:
-                    view.clear()
-                    self.window.fill_cards(view, values)
-                    view.doItemsLayout()
-                    scroll.setValue(position)
-                finally:
-                    view.setUpdatesEnabled(True)
+                self.remove_result_placeholders()
+                if self.term and added:
+                    values = list(self.entries.values())
+                    order = self.filters.get("sort", "popularity")
+                    key = {"date": "release_date" if kind == "movie" else "first_air_date",
+                           "rating": "vote_average", "votes": "vote_count", "popularity": "popularity"}.get(order)
+                    values.sort(key=(lambda item: title(item).casefold()) if order == "title"
+                                else (lambda item: item.get(key) or ("" if order == "date" else 0)),
+                                reverse=order != "title")
+                    new_ids = {item["id"] for item in added}
+                    for row, item in enumerate(values):
+                        if item["id"] in new_ids:
+                            view.insertItem(row, self.window.make_catalog_card(view, item))
+                    QTimer.singleShot(0, self.window.queue_visible_discover_artwork)
+                elif added:
+                    self.window.fill_cards(view, added)
+                view.doItemsLayout()
+                scroll.setValue(position)
             self.has_more = self.result_page < min(500, payload["total_pages"])
             self.result_page += 1
-            self.empty_pages = self.empty_pages + 1 if len(values) == previous_count else 0
+            self.empty_pages = 0 if added else self.empty_pages + 1
             self.auto_paused = self.has_more and self.empty_pages >= 3
             self.more.setText("Cargar más")
             self.more.setVisible(self.auto_paused)
             if self.auto_paused:
                 status = "Las últimas páginas no contienen más coincidencias. Puedes seguir buscando."
-            elif values:
-                status = f"Resultados cargados: {len(values)}."
+            elif self.entries:
+                status = f"Resultados cargados: {len(self.entries)}."
             elif self.has_more:
                 status = "Buscando más coincidencias…"
             else:
                 status = "No hay títulos que coincidan."
             self.window.status.setText(status)
-            if self.has_more and not self.auto_paused and len(values) == previous_count:
+            if self.has_more and not self.auto_paused and not added:
                 QTimer.singleShot(0, self.load_more)
             else:
                 QTimer.singleShot(0, self.fill_result_viewport)
 
         self.submit("results", lambda: catalog.results(kind, query), loaded)
+        view = self.window.results
+        columns = max(1, view.viewport().width() // max(1, view.gridSize().width()))
+        rows = view.viewport().height() // max(1, view.gridSize().height()) + 2
+        self.window.add_discover_placeholder(view, columns * rows)
 
     def toggle_filters(self):
         if self.panel.isVisible():

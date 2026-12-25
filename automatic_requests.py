@@ -13,7 +13,8 @@ from library import identify, published_episodes, published_season
 from services import Catalog, Mule, OperationCancelled, ServiceError, normalize, title, titles, year
 
 
-ITEM_FIELDS = ("id", "media_type", "title", "name", "original_title", "original_name", "release_date", "first_air_date")
+ITEM_FIELDS = ("id", "media_type", "title", "name", "original_title", "original_name",
+               "release_date", "first_air_date", "original_language")
 
 
 def log_automatic_request(event, job, **fields):
@@ -157,7 +158,7 @@ class AutomaticRequests:
             return False
         try:
             mule = Mule(preferences.mule_url, preferences.mule_password, self.closed)
-            transfers = {row["hash"].lower(): row for row in mule.downloads_with_connectivity()}
+            transfers = {row["hash"].lower(): row for row in mule.downloads_with_connectivity(reuse_recent=True)}
         except OperationCancelled:
             return False
         except ServiceError as error:
@@ -300,14 +301,16 @@ class AutomaticRequests:
         rows = mule.find_media(
             item, episode, preferences.network, language, preferences.resolution,
             exclude=excluded, require_language=True, allow_redownload=True,
+            allow_other_languages=preferences.allow_other_languages,
         )
         if not rows:
             if removed:
-                self.update(job, "missing", f"Descarga sin progreso retirada. No se encontró una alternativa en {language}.")
+                detail = "compatible" if preferences.allow_other_languages else f"en {language}"
+                self.update(job, "missing", f"Descarga sin progreso retirada. No se encontró una alternativa {detail}.")
             else:
                 self.update(job, "queued", "Sin alternativa compatible. Se conserva la descarga anterior.")
             return
-        current = {row["hash"].lower(): row for row in mule.downloads_with_connectivity()}
+        current = {row["hash"].lower(): row for row in mule.downloads_with_connectivity(only_hash=old_hash)}
         original = current.get(old_hash, {})
         if not removed and not self.needs_alternative(job["server"], old_hash, original):
             self.update(job, "queued", "La descarga anterior ya no está bloqueada.")
@@ -359,7 +362,15 @@ class AutomaticRequests:
                 if self.stalled_without_progress((job["server"], job["hash"]), previous):
                     self.remove_empty_download(mule, job)
                 else:
-                    mule.cancel_download(job["hash"])
+                    digest = job["hash"]
+                    current = next((row for row in mule.downloads_with_connectivity(only_hash=digest)
+                                    if row["hash"].lower() == digest), {})
+                    if (current.get("low_id_blocked") and current.get("status") in {"waiting", "downloading"}
+                            and not current.get("speed_bytes_per_second")
+                            and not (current.get("sources") or {}).get("transferring")
+                            and (current.get("transferred_bytes") or 0) <= (previous.get("transferred_bytes") or 0)
+                            and (current.get("completed_bytes") or 0) <= (previous.get("completed_bytes") or 0)):
+                        mule.cancel_download(digest)
             except ServiceError as error:
                 if error.status not in (404, 409):
                     record_error("Retirada de descarga sustituida", error)
@@ -451,7 +462,7 @@ class AutomaticRequests:
             self.notices.put(f"{name} ya está en la biblioteca.")
             return "finished", "in_library"
         mule = Mule(preferences.mule_url, preferences.mule_password, self.closed)
-        transfers = mule.downloads_with_connectivity()
+        transfers = mule.downloads(reuse_recent=True)
         queued = {row["hash"].lower(): row for row in transfers if row.get("status") != "completed"}
         match = self.queued_media(preferences.mule_url, item, transfers).get(episode) or queued.get(job["hash"])
         if match:
@@ -467,12 +478,17 @@ class AutomaticRequests:
         rows = mule.find_media(
             item, episode, preferences.network, language, preferences.resolution,
             exclude=excluded | queued.keys(), require_language=True, allow_redownload=True,
+            allow_other_languages=preferences.allow_other_languages,
         )
         if not rows:
+            if preferences.allow_other_languages:
+                return "missing", "No se encontraron archivos compatibles."
             return "missing", f"No se encontraron archivos compatibles con el idioma solicitado ({language})."
         best = rows[0]
         file_hash = best["hash"].lower()
-        if file_hash in queued:
+        current = [row for row in mule.downloads() if row.get("status") != "completed"]
+        if (episode in self.queued_media(preferences.mule_url, item, current)
+                or any(row["hash"].lower() == file_hash for row in current)):
             self.notices.put(f"{name} ya está en aMule.")
             return "finished", "already_queued"
         if self.closed.is_set():

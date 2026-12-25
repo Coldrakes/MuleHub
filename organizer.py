@@ -13,7 +13,7 @@ from tempfile import NamedTemporaryFile
 from urllib.parse import urlsplit
 
 from diagnostics import describe_error, record_error, record_request
-from library import LibraryEntry, LibraryScan, scan_libraries
+from library import LibraryEntry, scan_libraries
 from services import Mule, OperationCancelled, ServiceError, VIDEO_EXTENSIONS, check_cancelled, title, video_resolution, year
 
 
@@ -119,8 +119,12 @@ class Organizer:
                     connection.execute("ALTER TABLE transfers ADD COLUMN tmdb_id INTEGER")
         return connection
 
-    def scan_library(self, locations):
-        scan = scan_libraries(locations, self.stop_event)
+    def scan_library(self, locations, previous=None, report_progress=None, *, cancel=None, incremental=False):
+        scan = scan_libraries(
+            locations, cancel if cancel is not None else self.stop_event,
+            previous.entries if previous else (), report_progress,
+            previous_folders=previous.folders if previous else None, incremental=incremental,
+        )
         if not self.database.is_file():
             return scan
         with closing(self.connect()) as connection:
@@ -130,11 +134,11 @@ class Organizer:
                     "SELECT moved, kind, tmdb_id FROM transfers WHERE moved<>'' AND tmdb_id IS NOT NULL ORDER BY rowid"
                 )
             }
-        return LibraryScan([
+        return replace(scan, entries=[
             replace(entry, tmdb_id=identifiers[entry.path, entry.kind])
             if (entry.path, entry.kind) in identifiers else entry
             for entry in scan.entries
-        ], scan.unreadable)
+        ])
 
     def enqueue(self, mule, row, item, episode):
         server = mule.base
@@ -192,7 +196,8 @@ class Organizer:
         server = url.rstrip("/") + "/api/v1/"
         with closing(self.connect()) as connection:
             return {row["hash"]: row for row in connection.execute(
-                "SELECT hash, kind, title, year, season, episode FROM transfers WHERE server=? AND accepted=1",
+                "SELECT hash, kind, title, year, season, episode, tmdb_id, moved, problem "
+                "FROM transfers WHERE server=? AND accepted=1",
                 (server,),
             )}
 
@@ -259,7 +264,7 @@ class Organizer:
         if not pending:
             return [], []
         mule = Mule(url, preferences.mule_password, self.stop_event)
-        queue = {row["hash"].lower(): row for row in mule.downloads()}
+        queue = {row["hash"].lower(): row for row in mule.downloads(reuse_recent=True)}
         moved = []
         problems = []
         for job in pending:

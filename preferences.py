@@ -1,18 +1,19 @@
 import json
 import os
 from dataclasses import dataclass
+from os import scandir
 from pathlib import Path
 
 from keyring.backends.Windows import WinVaultKeyring, pywintypes
 from keyring.errors import KeyringError
-from PySide6.QtCore import QDir, QSettings, QUrl, Signal
+from PySide6.QtCore import QDir, QSettings, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout,
-    QLabel, QLineEdit, QPushButton, QScrollArea, QTabWidget, QVBoxLayout, QWidget,
+    QGroupBox, QLabel, QLineEdit, QPushButton, QScrollArea, QTabWidget, QVBoxLayout, QWidget,
 )
 
-from services import ServiceError, validate_mule_url
+from services import Catalog, Mule, ServiceError, validate_mule_url
 
 
 NETWORKS = ("global", "kad", "local", "all")
@@ -29,6 +30,7 @@ class Preferences:
     language: str = ""
     resolution: str = RESOLUTIONS[0]
     auto_download: bool = False
+    allow_other_languages: bool = False
     library_directory: str = ""
     movies_directory: str = ""
     series_directory: str = ""
@@ -82,6 +84,7 @@ class PreferenceStore:
             language=self.settings.value("language", "", type=str),
             resolution=resolution if resolution in RESOLUTIONS else RESOLUTIONS[0],
             auto_download=self.settings.value("auto_download", False, type=bool),
+            allow_other_languages=self.settings.value("allow_other_languages", False, type=bool),
             library_directory=self.settings.value("library_directory", "", type=str),
             movies_directory=self.settings.value("movies_directory", "", type=str),
             series_directory=self.settings.value("series_directory", "", type=str),
@@ -95,7 +98,8 @@ class PreferenceStore:
                 self.vault.set_password(self.service, self.account, data)
             except (KeyringError, OSError, pywintypes.error, ValueError):
                 raise ServiceError("No se pudieron guardar las credenciales en Windows.") from None
-        for key in ("url", "network", "language", "resolution", "auto_download", "library_directory", "movies_directory", "series_directory"):
+        for key in ("url", "network", "language", "resolution", "auto_download", "allow_other_languages",
+                    "library_directory", "movies_directory", "series_directory"):
             self.settings.setValue(key, getattr(preferences, key))
         self.settings.sync()
         if self.settings.status() != QSettings.Status.NoError:
@@ -107,6 +111,7 @@ class OptionsPage(QWidget):
 
     def __init__(self, parent, preferences, store, scan_panel=None):
         super().__init__(parent)
+        self.parent_window = parent
         self.preferences = preferences
         self.store = store
         self.token = QLineEdit(preferences.token)
@@ -128,6 +133,9 @@ class OptionsPage(QWidget):
         self.auto_download = QCheckBox("Descargar el mejor resultado sin confirmación")
         self.auto_download.setToolTip(self.auto_download.text())
         self.auto_download.setChecked(preferences.auto_download)
+        self.allow_other_languages = QCheckBox("Descargar en otros idiomas")
+        self.allow_other_languages.setChecked(preferences.allow_other_languages)
+        self.allow_other_languages.setToolTip("Si falta el idioma preferido, prioriza la versión original.")
         self.movies_directory = QLineEdit(preferences.movies_directory)
         self.series_directory = QLineEdit(preferences.series_directory)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
@@ -135,20 +143,37 @@ class OptionsPage(QWidget):
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Cancelar")
         buttons.accepted.connect(self.save)
         buttons.rejected.connect(self.reset_fields)
-        settings = QWidget()
-        layout = QFormLayout(settings)
-        self.general_form = layout
+        self.tabs = QTabWidget()
+        self.forms = []
+        library = self.add_settings_tab("Biblioteca")
+        folders = self.add_settings_group(library, "Carpetas")
+        downloads = self.add_settings_group(self.add_settings_tab("Descargas"), "Selección de archivos")
+        connections = self.add_settings_tab("Conexiones")
+        tmdb = self.add_settings_group(connections, "TMDB")
+        mule = self.add_settings_group(connections, "aMule")
+        tmdb.addRow("Token de TMDB", self.token)
+        self.add_check(tmdb, "Probar conexión con TMDB", self.check_tmdb)
         for label, field in (
-            ("Token de lectura de TMDB", self.token), ("URL de aMule", self.url),
-            ("Contraseña de amuleapi", self.password), ("Red", self.network),
-            ("Idioma preferido", self.language), ("Resolución preferida", self.resolution),
-            ("Descarga", self.auto_download),
+            ("URL de aMule", self.url), ("Contraseña de amuleapi", self.password), ("Red de búsqueda", self.network),
         ):
-            layout.addRow(label, field)
+            mule.addRow(label, field)
+        self.add_check(mule, "Probar conexión con aMule", self.check_mule)
+        for label, field in (
+            ("Idioma preferido", self.language), ("Resolución preferida", self.resolution),
+        ):
+            downloads.addRow(label, field)
+        downloads.addRow(self.auto_download)
+        downloads.addRow(self.allow_other_languages)
+        language_order = QLabel("Idioma preferido → versión original → otro idioma disponible.")
+        language_order.setWordWrap(True)
+        language_order.setObjectName("muted")
+        self.allow_other_languages.toggled.connect(language_order.setVisible)
+        downloads.addRow(language_order)
+        language_order.setVisible(preferences.allow_other_languages)
         self.open_web_button = QPushButton("Abrir interfaz web de aMule")
         self.open_web_button.setToolTip("Activa amuleapi y configura su contraseña Admin en los controles remotos de aMule.")
         self.open_web_button.clicked.connect(self.open_mule_web)
-        layout.addRow("", self.open_web_button)
+        mule.addRow(self.open_web_button)
         for name, field in (("Carpeta de películas", self.movies_directory), ("Carpeta de series", self.series_directory)):
             field.setPlaceholderText(preferences.library_directory or name)
             field.setToolTip(r"Puedes escribir una ruta de red completa, por ejemplo \\servidor\biblioteca.")
@@ -158,15 +183,13 @@ class OptionsPage(QWidget):
             browse.setAutoDefault(False)
             browse.clicked.connect(lambda _checked, target=field, label=name: self.choose_directory(target, label))
             row.addWidget(browse)
-            layout.addRow(name, row)
-        self.tabs = QTabWidget()
-        general_scroll = QScrollArea()
-        general_scroll.setFrameStyle(0)
-        general_scroll.setWidgetResizable(True)
-        general_scroll.setWidget(settings)
-        self.tabs.addTab(general_scroll, "General")
+            folders.addRow(name, row)
+            self.add_check(folders, f"Comprobar {name.lower()}",
+                           lambda status, target=field: self.check_folder(target, status))
         if scan_panel is not None:
-            self.tabs.addTab(scan_panel, "Escaneo de la biblioteca")
+            scan_panel.setMinimumHeight(300)
+            library.insertWidget(library.count() - 1, scan_panel, 1)
+            scan_panel.show()
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         heading = QLabel("Ajustes")
@@ -182,13 +205,96 @@ class OptionsPage(QWidget):
         super().resizeEvent(event)
         compact = self.width() < 1155
         wrap = QFormLayout.RowWrapPolicy.WrapAllRows if compact else QFormLayout.RowWrapPolicy.DontWrapRows
-        if self.general_form.rowWrapPolicy() != wrap:
-            self.general_form.setRowWrapPolicy(wrap)
+        for form in self.forms:
+            form.setRowWrapPolicy(wrap)
         label = "Descarga automática" if compact else self.auto_download.toolTip()
         if self.auto_download.text() != label:
             self.auto_download.setText(label)
             self.open_web_button.setText("Abrir aMule web" if compact else "Abrir interfaz web de aMule")
-            self.general_form.labelForField(self.token).setText("Token de TMDB" if compact else "Token de lectura de TMDB")
+
+    def add_settings_tab(self, label):
+        scroll = QScrollArea()
+        scroll.setFrameStyle(0)
+        scroll.setWidgetResizable(True)
+        content = QWidget()
+        layout = QVBoxLayout(content)
+        layout.addStretch()
+        scroll.setWidget(content)
+        self.tabs.addTab(scroll, label)
+        return layout
+
+    def add_settings_group(self, page, label):
+        group = QGroupBox(label)
+        form = QFormLayout(group)
+        self.forms.append(form)
+        page.insertWidget(page.count() - 1, group)
+        return form
+
+    def add_diagnostics(self, directory):
+        layout = self.add_settings_group(self.add_settings_tab("Diagnóstico"), "Registros de la sesión")
+        for label, filename in (
+            ("Abrir registro de errores", "mulehub.log"),
+            ("Abrir registro de solicitudes", "mulehub-solicitudes.log"),
+        ):
+            button = QPushButton(label)
+            button.clicked.connect(lambda _checked, path=directory / filename: self.open_log(path))
+            layout.addRow(button)
+
+    def open_log(self, path):
+        if not path.is_file() or not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
+            self.message.setText("No se pudo abrir el registro de esta sesión.")
+
+    def add_check(self, form, label, check):
+        button = QPushButton(label)
+        status = QLabel()
+        status.setWordWrap(True)
+        status.setTextFormat(Qt.TextFormat.PlainText)
+        button.clicked.connect(lambda: check(status))
+        form.addRow(button)
+        form.addRow(status)
+
+    def run_check(self, label, work, status):
+        self.parent_window.run(f"Comprobando {label}…", work, status.setText, status=status)
+
+    def check_tmdb(self, status):
+        token = self.token.text().strip() or os.getenv("TMDB_READ_TOKEN", "").strip()
+        if not token:
+            status.setText("Introduce el token de lectura de TMDB.")
+            return
+
+        def verify():
+            Catalog(token, self.parent_window.stop_event).get("genre/movie/list")
+            return "TMDB responde correctamente."
+
+        self.run_check("TMDB", verify, status)
+
+    def check_mule(self, status):
+        candidate = Preferences(url=self.url.text().strip(), password=self.password.text())
+
+        def verify():
+            mule = Mule(candidate.mule_url, candidate.mule_password, self.parent_window.stop_event)
+            mule.downloads()
+            return "aMule responde y permite consultar la cola de descargas."
+
+        self.run_check("aMule", verify, status)
+
+    def check_folder(self, field, status):
+        path = field.text().strip()
+        if not path and not (self.movies_directory.text().strip() or self.series_directory.text().strip()):
+            path = self.preferences.library_directory
+        if not path or not Path(path).is_absolute():
+            status.setText("Indica una ruta absoluta para comprobarla.")
+            return
+
+        def verify():
+            try:
+                with scandir(path) as entries:
+                    next(entries, None)
+            except OSError:
+                return "No se puede leer la carpeta. Comprueba la ruta y los permisos de acceso."
+            return "Carpeta accesible para lectura."
+
+        self.run_check("la carpeta", verify, status)
 
     def open_mule_web(self):
         url = self.url.text().strip() or self.preferences.mule_url
@@ -209,6 +315,7 @@ class OptionsPage(QWidget):
         self.language.setText(preferences.language)
         self.resolution.setCurrentText(preferences.resolution)
         self.auto_download.setChecked(preferences.auto_download)
+        self.allow_other_languages.setChecked(preferences.allow_other_languages)
         self.movies_directory.setText(preferences.movies_directory)
         self.series_directory.setText(preferences.series_directory)
         self.message.clear()
@@ -232,6 +339,7 @@ class OptionsPage(QWidget):
             language=self.language.text().strip(),
             resolution=self.resolution.currentText(),
             auto_download=self.auto_download.isChecked(),
+            allow_other_languages=self.allow_other_languages.isChecked(),
             library_directory="" if movies or series else self.preferences.library_directory,
             movies_directory=movies,
             series_directory=series,

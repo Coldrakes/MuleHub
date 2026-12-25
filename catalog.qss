@@ -93,6 +93,11 @@ QTableWidget#requestTable {
     border: 1px solid #334359;
 }
 QTableWidget#requestTable::item { padding: 2px 6px; }
+QFrame#queueSection { background: #111a28; border: 1px solid #2a384c; border-radius: 8px; }
+QLabel#queueSectionHeading { color: #e6effc; font-weight: 650; }
+QPushButton#queueSectionAction { padding: 4px 10px; }
+QSplitter::handle:vertical { background: #202c3c; }
+QSplitter::handle:vertical:hover { background: #3b82f6; }
 QHeaderView::section {
     background: #263246;
     color: #e6effc;

@@ -29,7 +29,9 @@ class DiscoverMotion(QStyledItemDelegate):
 
     def update_zoom(self, value):
         self.amount = value
-        self.view.viewport().update()
+        for index in (self.hovered, self.leaving):
+            if index.isValid():
+                self.view.viewport().update(self.view.visualRect(index))
 
     def eventFilter(self, watched, event):
         if event.type() in (QEvent.Type.MouseMove, QEvent.Type.Leave):
@@ -39,6 +41,8 @@ class DiscoverMotion(QStyledItemDelegate):
                 if pointed.data(Qt.ItemDataRole.UserRole):
                     index = QPersistentModelIndex(pointed)
             if index != self.hovered:
+                if self.leaving.isValid():
+                    self.view.viewport().update(self.view.visualRect(self.leaving))
                 self.previous_amount = self.amount
                 self.leaving, self.hovered = self.hovered, index
                 self.zoom.stop()

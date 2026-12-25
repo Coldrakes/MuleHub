@@ -7,6 +7,7 @@ import secrets
 import socket
 import subprocess
 import time
+import winreg
 from dataclasses import replace
 from ctypes import wintypes
 from enum import IntEnum
@@ -17,6 +18,7 @@ from urllib.parse import urlsplit
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QInputDialog, QLineEdit
 
+from diagnostics import record_error
 from preferences import PreferenceStore
 from services import Mule, ServiceError
 
@@ -82,7 +84,7 @@ def save_core_settings(path, original, updated):
             temporary.unlink(missing_ok=True)
 
 
-def amule_is_running():
+def amule_is_running(*, include_api=True):
     class ProcessEntry(ctypes.Structure):
         _fields_ = [
             ("size", wintypes.DWORD), ("usage", wintypes.DWORD), ("process_id", wintypes.DWORD),
@@ -101,10 +103,13 @@ def amule_is_running():
         raise ctypes.WinError(ctypes.get_last_error())
     entry = ProcessEntry()
     entry.size = ctypes.sizeof(entry)
+    names = {"amule.exe", "amuled.exe"}
+    if include_api:
+        names.add("amuleapi.exe")
     try:
         more = kernel.Process32FirstW(snapshot, ctypes.byref(entry))
         while more:
-            if entry.name.casefold() in {"amule.exe", "amuled.exe", "amuleapi.exe"}:
+            if entry.name.casefold() in names:
                 return True
             more = kernel.Process32NextW(snapshot, ctypes.byref(entry))
         if ctypes.get_last_error() != 18:  # ERROR_NO_MORE_FILES
@@ -112,6 +117,43 @@ def amule_is_running():
         return False
     finally:
         kernel.CloseHandle(snapshot)
+
+
+def installed_amule_executable():
+    uninstall_key = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\aMule"
+    for root, view in (
+        (winreg.HKEY_LOCAL_MACHINE, winreg.KEY_WOW64_64KEY),
+        (winreg.HKEY_LOCAL_MACHINE, winreg.KEY_WOW64_32KEY),
+        (winreg.HKEY_CURRENT_USER, 0),
+    ):
+        try:
+            with winreg.OpenKey(root, uninstall_key, 0, winreg.KEY_READ | view) as key:
+                location, _ = winreg.QueryValueEx(key, "InstallLocation")
+        except OSError:
+            continue
+        if isinstance(location, str) and location:
+            executable = Path(os.path.expandvars(location)) / "bin" / "amule.exe"
+            if executable.is_absolute() and executable.is_file():
+                return executable
+    for variable in ("ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"):
+        directory = os.getenv(variable)
+        if directory:
+            executable = Path(directory) / "aMule" / "bin" / "amule.exe"
+            if executable.is_file():
+                return executable
+    return None
+
+
+def start_local_amule(stop_event):
+    try:
+        if stop_event.is_set() or amule_is_running(include_api=False):
+            return
+        executable = installed_amule_executable()
+        if executable and not stop_event.is_set():
+            # SW_SHOWMINNOACTIVE abre aMule minimizado sin quitar el foco a MuleHub.
+            os.startfile(str(executable), cwd=str(executable.parent), show_cmd=7)
+    except OSError as error:
+        record_error("Inicio de aMule local", error)
 
 
 def port_is_open(port):

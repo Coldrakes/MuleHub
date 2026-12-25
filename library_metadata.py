@@ -3,9 +3,28 @@ import re
 from datetime import date
 from hashlib import sha256
 from tempfile import NamedTemporaryFile
+from threading import Lock
+from time import time
+from weakref import WeakValueDictionary
 
 from diagnostics import record_error
-from services import ServiceError, check_cancelled, normalize, request, title, year
+from services import OperationCancelled, ServiceError, check_cancelled, normalize, request, title, year
+
+SEASON_REFRESH_SECONDS = 24 * 60 * 60
+metadata_locks = WeakValueDictionary()
+metadata_locks_guard = Lock()
+
+
+def metadata_lock(path):
+    with metadata_locks_guard:
+        lock = metadata_locks.get(path)
+        if lock is None:
+            metadata_locks[path] = lock = Lock()
+        return lock
+
+
+def active_series(item):
+    return bool(item.get("in_production") or item.get("status") in {"Returning Series", "In Production", "Planned"})
 
 
 def fetch_details(catalog, item):
@@ -52,7 +71,7 @@ def load_local_metadata(key, folders, catalog, name, stop_event, *, selected=Non
             else:
                 if isinstance(credits.get("cast"), list):
                     item["aggregate_credits"] = credits
-                    write_local_metadata(path, data, stop_event)
+                    write_local_metadata(path, data, stop_event, merge_seasons=True)
         return data, path
     if catalog is None:
         return None
@@ -60,15 +79,7 @@ def load_local_metadata(key, folders, catalog, name, stop_event, *, selected=Non
     if not item:
         return None
     item = details if details is not None else fetch_details(catalog, item)
-    seasons = {}
-    if kind == "tv":
-        today = date.today().isoformat()
-        for season in item.get("seasons", []):
-            number = season["season_number"]
-            if (season.get("air_date") or "") > today:
-                continue
-            seasons[str(number)] = catalog.get(f"tv/{item['id']}/season/{number}")["episodes"]
-    data = {"version": 1, "item": item, "seasons": seasons}
+    data = {"version": 1, "item": item, "seasons": {}}
     path = paths[0]
     try:
         path.parent.mkdir(exist_ok=True)
@@ -79,11 +90,88 @@ def load_local_metadata(key, folders, catalog, name, stop_event, *, selected=Non
                 path.with_suffix(f".{field}.jpg").write_bytes(image)
     except OSError as error:
         record_error("Guardado de imágenes de la biblioteca", error)
-    write_local_metadata(path, data, stop_event)
+    write_local_metadata(path, data, stop_event, merge_seasons=True)
     return data, path
 
 
-def write_local_metadata(path, data, stop_event):
+def read_matching_metadata(path, series_id):
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if data["version"] == 1 and data["item"]["id"] == series_id and isinstance(data["seasons"], dict):
+            return data
+    except (OSError, KeyError, TypeError, ValueError):
+        pass
+    return None
+
+
+def load_local_season(record, season, catalog, stop_event, *, refresh=None):
+    check_cancelled(stop_event)
+    data, path = record
+    identifier = data["item"]["id"]
+    target = path.with_suffix(f".tv-{identifier}.season-{season}.json")
+    if refresh is None:
+        numbers = [row["season_number"] for row in data["item"].get("seasons", [])
+                   if row.get("air_date") and row["air_date"] <= date.today().isoformat()]
+        refresh = active_series(data["item"]) and season >= max(numbers, default=season)
+    with metadata_lock(target):
+        stored = None
+        try:
+            stored = json.loads(target.read_text(encoding="utf-8"))
+            if not isinstance(stored["episodes"], list) or not isinstance(stored["checked_at"], (int, float)):
+                stored = None
+        except (OSError, KeyError, TypeError, ValueError):
+            stored = None
+        cached = stored["episodes"] if stored else data["seasons"].get(str(season))
+        if cached is not None and (not refresh or catalog is None
+                                   or stored and time() - stored["checked_at"] < SEASON_REFRESH_SECONDS):
+            return cached
+        if catalog is None:
+            raise ServiceError("Esta temporada aún no está guardada. Configura TMDB para cargarla.")
+        try:
+            episodes = catalog.get(f"tv/{identifier}/season/{season}")["episodes"]
+        except OperationCancelled:
+            raise
+        except ServiceError:
+            if cached is not None:
+                return cached
+            raise
+        write_metadata_file(target, {"checked_at": time(), "episodes": episodes}, stop_event)
+        return episodes
+
+
+def local_series_coverage(record, catalog, stop_event):
+    today = date.today().isoformat()
+    item = record[0]["item"]
+    airing = active_series(item)
+    seasons = item.get("seasons", [])
+    if airing and catalog is not None:
+        try:
+            seasons = catalog.get(f"tv/{item['id']}")["seasons"]
+        except OperationCancelled:
+            raise
+        except ServiceError:
+            pass
+    eligible = [season["season_number"] for season in seasons
+                if season["season_number"] > 0 and (season.get("air_date") or "") <= today]
+    latest = max(eligible, default=0)
+    return {
+        (number, episode["episode_number"])
+        for number in eligible
+        for episode in load_local_season(record, number, catalog, stop_event, refresh=airing and number == latest)
+        if episode.get("air_date") and episode["air_date"] <= today
+    }
+
+
+def write_local_metadata(path, data, stop_event, *, merge_seasons=False):
+    with metadata_lock(path):
+        if merge_seasons:
+            saved = read_matching_metadata(path, data["item"]["id"])
+            if saved:
+                data = {**data, "seasons": {**data["seasons"], **saved["seasons"]}}
+        write_metadata_file(path, data, stop_event)
+
+
+def write_metadata_file(path, data, stop_event):
     check_cancelled(stop_event)
     temporary = None
     try:
@@ -152,12 +240,10 @@ def library_filter_options(items):
 
 def filter_library_titles(items, filters):
     genres = {int(value) for value in filters.get("genre", "").split("|") if value}
-    minimum = float(filters.get("rating", 0))
     selected = [
         item for item in items
         if (not genres or genres.intersection(item.get("genre_ids") or [genre["id"] for genre in item.get("genres", [])]))
         and (not filters.get("year") or year(item) == filters["year"])
-        and (not minimum or (item.get("vote_average") or 0) >= minimum)
         and (not filters.get("audio") or item.get("original_language") == filters["audio"])
         and (not filters.get("country") or filters["country"] in origin_countries(item))
     ]
@@ -166,5 +252,5 @@ def filter_library_titles(items, filters):
         return sorted(selected, key=lambda item: normalize(title(item)))
     if order == "date":
         return sorted(selected, key=lambda item: item.get("release_date") or item.get("first_air_date") or "", reverse=True)
-    field = "vote_average" if order == "rating" else "popularity"
+    field = {"rating": "vote_average", "votes": "vote_count"}.get(order, "popularity")
     return sorted(selected, key=lambda item: item.get(field) or 0, reverse=True)

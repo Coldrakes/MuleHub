@@ -2,11 +2,14 @@ import json
 import re
 import time
 import unicodedata
+from copy import deepcopy
 from pathlib import PurePath
 from threading import Lock
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+from diagnostics import record_request
 
 
 class ServiceError(Exception):
@@ -218,6 +221,18 @@ def advertised_names(rows):
 
 
 SPANISH_TAGS = {"castellano", "espanol", "spanish", "spa", "esp", "cast", "latino", "latam"}
+AUDIO_LANGUAGE_TAGS = (
+    SPANISH_TAGS | {"es"},
+    {"en", "eng", "english", "ingles"},
+    {"fr", "fra", "fre", "french", "frances", "vf", "vfq"},
+    {"it", "ita", "italian", "italiano"},
+    {"de", "deu", "ger", "german", "aleman", "deutsch"},
+    {"pt", "por", "portuguese", "portugues"},
+    {"ja", "jpn", "japanese", "japones"},
+    {"ko", "kor", "korean", "coreano"},
+    {"zh", "zho", "chi", "chinese", "chino", "mandarin"},
+    {"ru", "rus", "russian", "ruso"},
+)
 SUBTITLE_TAGS = {"sub", "subs", "subtitulos", "subtitles", "subtitulado", "subbed"}
 SPANISH_AUDIO_CODEC = re.compile(r"\b(?:es (?:dts|e?ac ?3|aac)|(?:dts|e?ac ?3|aac) es)\b")
 RELEASE_YEAR = re.compile(r"\b(?:19|20)\d{2}\b")
@@ -226,15 +241,17 @@ RELEASE_PREFIX = re.compile(r"^(?:web ?(?:dl|rip)|blu ?ray|b[dr]rip|hdtv|remux|m
 
 def matches_language(suffix, language):
     preferred = normalize(language)
-    if preferred in SPANISH_TAGS | {"es"}:
-        words = suffix.split()
-        return bool(SPANISH_AUDIO_CODEC.search(suffix)) or any(
-            word in SPANISH_TAGS
-            and (index == 0 or words[index - 1] not in SUBTITLE_TAGS)
-            and (index + 1 == len(words) or words[index + 1] not in SUBTITLE_TAGS)
-            for index, word in enumerate(words)
-        )
-    return bool(preferred and f" {preferred} " in f" {suffix} ")
+    if not preferred:
+        return False
+    if preferred in SPANISH_TAGS | {"es"} and SPANISH_AUDIO_CODEC.search(suffix):
+        return True
+    tags = next((tags for tags in AUDIO_LANGUAGE_TAGS if preferred in tags), {preferred})
+    for tag in tags - {"es"}:
+        for match in re.finditer(rf"(?<!\w){re.escape(tag)}(?!\w)", suffix):
+            neighbors = suffix[:match.start()].split()[-1:] + suffix[match.end():].split()[:1]
+            if not SUBTITLE_TAGS.intersection(neighbors):
+                return True
+    return False
 
 
 def release_suffix(name, variants, release_year):
@@ -254,7 +271,7 @@ def release_suffix(name, variants, release_year):
 
 
 def ranked_results(rows, item, episode=None, language="", resolution="1080p", *,
-                   require_language=False, allow_redownload=False):
+                   require_language=False, allow_redownload=False, allow_other_languages=False):
     candidates = []
     title_variants = media_search_titles(item)
     for row in advertised_names(rows):
@@ -286,10 +303,14 @@ def ranked_results(rows, item, episode=None, language="", resolution="1080p", *,
         if sources["total"] < 1:
             continue
         language_match = matches_language(suffix, language)
-        if require_language and not language_match:
+        if require_language and not allow_other_languages and not language_match:
             continue
+        original_match = allow_other_languages and (
+            matches_language(suffix, item.get("original_language") or "") or matches_language(suffix, "vo")
+        )
         score = (
             language_match,
+            original_match,
             sources["complete"] > 0,
             bool({resolution, f"m{resolution}"} & set(stem.split())),
             sources["complete"],
@@ -322,6 +343,11 @@ class Mule:
     blocked_sources = {}
     blocked_lock = Lock()
     search_lock = Lock()
+    queue_lock = Lock()
+    queue_snapshots = {}
+    queue_generation = 0
+    productive_fallbacks = {}
+    source_checks = {}
 
     def __init__(self, url, password, stop_event=None):
         self.stop_event = stop_event
@@ -350,23 +376,64 @@ class Mule:
                 raise
             raise ServiceError(f"aMule rechazó la operación «{operation}» (HTTP 400).", 400, operation) from None
 
-    def downloads(self):
-        return self.call("downloads?status=all")["downloads"]
+    def downloads(self, *, reuse_recent=False):
+        check_cancelled(self.stop_event)
+        with self.queue_lock:
+            generation = Mule.queue_generation
+            cached = self.queue_snapshots.get(self.base)
+            if reuse_recent and cached and time.monotonic() - cached[0] < 5:
+                return deepcopy(cached[1])
+        started = time.monotonic()
+        rows = self.call("downloads?status=all")["downloads"]
+        with self.queue_lock:
+            cached = self.queue_snapshots.get(self.base)
+            if generation == Mule.queue_generation and (not cached or cached[0] <= started):
+                self.queue_snapshots[self.base] = (started, deepcopy(rows))
+                if len(self.queue_snapshots) > 8:
+                    self.queue_snapshots.pop(next(iter(self.queue_snapshots)))
+        return rows
 
-    def downloads_with_connectivity(self):
-        rows = self.downloads()
+    def invalidate_downloads(self):
+        with self.queue_lock:
+            Mule.queue_generation += 1
+            self.queue_snapshots.pop(self.base, None)
+
+    def downloads_with_connectivity(self, *, reuse_recent=False, only_hash=None):
+        rows = self.downloads(reuse_recent=reuse_recent)
         for row in rows:
             file_hash = row["hash"].lower()
+            if only_hash is not None and file_hash != only_hash:
+                continue
             key = self.base, file_hash
             sources = row.get("sources") or {}
             if row.get("status") == "completed" or row.get("speed_bytes_per_second") or sources.get("transferring"):
                 with self.blocked_lock:
                     self.blocked_sources.pop(key, None)
+                    self.source_checks.pop(key, None)
                 continue
             if row.get("status") not in {"waiting", "downloading"} or not sources.get("total"):
+                with self.blocked_lock:
+                    self.source_checks.pop(key, None)
                 continue
+            now = time.monotonic()
+            signature = (sources["total"], row.get("completed_bytes"), row.get("transferred_bytes"))
+            if reuse_recent and only_hash is None:
+                with self.blocked_lock:
+                    cached = self.source_checks.get(key)
+                    if cached is None or cached[0] != signature:
+                        self.source_checks[key] = (signature, now, None, False)
+                        if len(self.source_checks) > 1024:
+                            self.source_checks.pop(next(iter(self.source_checks)))
+                        continue
+                    _, stalled_since, checked_at, blocked = cached
+                    if now - stalled_since < 20 or checked_at is not None and now - checked_at < 30:
+                        if blocked:
+                            row["low_id_blocked"] = True
+                        continue
             try:
                 details = self.call(f"downloads/{file_hash}/clients")
+            except OperationCancelled:
+                raise
             except ServiceError:
                 continue
             clients = details.get("clients") or []
@@ -376,8 +443,13 @@ class Mule:
                 and all(client.get("download_state") == "low_to_low_ip" for client in clients)
             )
             with self.blocked_lock:
+                previous = self.source_checks.get(key)
+                self.source_checks[key] = (signature, previous[1] if previous and previous[0] == signature else now,
+                                           now, blocked)
+                if len(self.source_checks) > 1024:
+                    self.source_checks.pop(next(iter(self.source_checks)))
                 if blocked:
-                    self.blocked_sources[key] = time.monotonic() + 300
+                    self.blocked_sources[key] = now + 300
                 elif any(client.get("download_state") not in {None, "low_to_low_ip", "unknown"} for client in clients):
                     self.blocked_sources.pop(key, None)
             if blocked:
@@ -415,19 +487,32 @@ class Mule:
             raise
         path = f"search/{int(started['search_id'])}"
         deadline = time.monotonic() + 50
-        while True:
-            snapshot = self.call(path + "/results?limit=500")
-            if snapshot["progress"]["state"] != "running":
-                break
-            if time.monotonic() >= deadline:
-                self.call(path + "/stop", method="POST")
+        active = True
+        try:
+            while True:
                 snapshot = self.call(path + "/results?limit=500")
-                break
-            if self.stop_event is None:
-                time.sleep(2)
-            else:
-                self.stop_event.wait(2)
-                check_cancelled(self.stop_event)
+                active = snapshot["progress"]["state"] == "running"
+                if not active:
+                    break
+                if time.monotonic() >= deadline:
+                    self.call(path + "/stop", method="POST")
+                    active = False
+                    snapshot = self.call(path + "/results?limit=500")
+                    break
+                if self.stop_event is None:
+                    time.sleep(2)
+                else:
+                    self.stop_event.wait(2)
+                    check_cancelled(self.stop_event)
+        finally:
+            if active and self.stop_event is not None and self.stop_event.is_set():
+                # La orden de parada debe llegar a la API aunque la búsqueda ya esté cancelada localmente.
+                try:
+                    request(self.base + path + "/stop", self.token, method="POST", timeout=5)
+                except ServiceError as error:
+                    if error.status not in (404, 409):
+                        raise ServiceError("aMule no confirmó la cancelación.", error.status, "search_stop_failed") from None
+        check_cancelled(self.stop_event)
         results = snapshot["results"]
         while results and len(results) < snapshot.get("total", len(results)):
             page = self.call(f"{path}/results?limit=500&offset={len(results)}")["results"]
@@ -449,32 +534,50 @@ class Mule:
         return ""
 
     def find_media(self, item, episode, network, language, resolution, *,
-                   exclude=(), require_language=False, allow_redownload=False):
+                   exclude=(), require_language=False, allow_redownload=False, allow_other_languages=False):
         names = media_search_titles(item)
         if episode is None:
             batches = (names, tuple(f"{name} {year(item)}".strip() for name in names))
         else:
             batches = tuple(zip(*(episode_queries(name, episode) for name in names)))
-        rows = []
+        rows = {}
         ranked = []
         searched = set()
         networks = (network, "all", "kad") if network == "global" else (network,)
         for search_network in networks:
             try:
-                for batch in batches:
-                    for query in batch:
+                strategy = (self.base, episode is not None, search_network)
+                with self.blocked_lock:
+                    preferred_batch = self.productive_fallbacks.get(strategy)
+                order = list(range(len(batches)))
+                if require_language and preferred_batch in order[2:]:
+                    order.remove(preferred_batch)
+                    order.insert(1, preferred_batch)
+                for batch_index in order:
+                    batch = batches[batch_index]
+                    for title_variant, query in enumerate(batch):
                         key = search_network, query.casefold()
                         if key in searched:
                             continue
                         searched.add(key)
-                        rows.extend(self.search_media_query(query, search_network, episode))
-                    eligible = [row for row in rows if row["hash"].lower() not in exclude]
+                        for row in self.search_media_query(query, search_network, episode,
+                                                           batch=batch_index, title_variant=title_variant):
+                            rows[row["hash"].lower(), row["name"]] = row
+                    eligible = [row for (digest, _), row in rows.items() if digest not in exclude]
                     ranked = ranked_results(
                         self.exclude_blocked_sources(eligible), item, episode, language, resolution,
                         require_language=require_language, allow_redownload=allow_redownload,
+                        allow_other_languages=allow_other_languages,
                     )
                     if ranked and ranked[0]["sources"]["complete"] > 0:
-                        return ranked
+                        _, suffix, _ = release_suffix(ranked[0]["name"], names, year(item) if episode is None else "")
+                        if not allow_other_languages or matches_language(suffix, language):
+                            if require_language and batch_index:
+                                with self.blocked_lock:
+                                    self.productive_fallbacks[strategy] = batch_index
+                                    if len(self.productive_fallbacks) > 24:
+                                        self.productive_fallbacks.pop(next(iter(self.productive_fallbacks)))
+                            return ranked
                 if search_network == "all":
                     break
             except ServiceError as error:
@@ -482,7 +585,20 @@ class Mule:
                     raise
         return ranked
 
-    def search_media_query(self, query, network, episode):
+    def search_media_query(self, query, network, episode, *, batch=None, title_variant=None):
+        started = time.monotonic()
+        rows = None
+        try:
+            rows = self.search_media_variant(query, network, episode)
+            return rows
+        finally:
+            record_request("search_variant", network=network, episode_search=episode is not None,
+                           batch=batch, title_variant=title_variant,
+                           duration_ms=round((time.monotonic() - started) * 1000),
+                           results=len(rows) if rows is not None else None,
+                           outcome="received" if rows is not None else "interrupted")
+
+    def search_media_variant(self, query, network, episode):
         try:
             return self.search(query, network)
         except ServiceError as error:
@@ -513,8 +629,10 @@ class Mule:
             raise ServiceError("El identificador del archivo no es válido.")
         body = {"ecid": ecid} if ecid is not None else {}
         self.call(f"search/results/{file_hash}/download", body)
+        self.invalidate_downloads()
 
     def cancel_download(self, file_hash):
         if not re.fullmatch(r"[a-fA-F0-9]{32}", file_hash):
             raise ServiceError("El identificador del archivo no es válido.")
         self.call(f"downloads/{file_hash}", method="DELETE")
+        self.invalidate_downloads()

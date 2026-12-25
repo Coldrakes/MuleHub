@@ -6,9 +6,11 @@ Aplicación de escritorio para Windows que consulta películas y series en TMDB 
 
 En Windows x64, abre el instalador de MuleHub publicado en [GitHub Releases](https://github.com/Coldrakes/MuleHub/releases). El instalador solicita permisos de administrador al iniciarse y propone `Archivos de programa\MuleHub`. Puedes elegir otra carpeta durante la instalación. Si no detecta aMule, ofrece instalar la versión oficial con la API y la interfaz web.
 
-La opción **Configurar automáticamente la conexión local con aMule** está activada por defecto. Si todavía no hay una contraseña de administrador de **amuleapi**, el instalador te pide que la elijas y la guarda en el Administrador de credenciales de Windows. Habilita las conexiones externas y el inicio de **amuleapi** en `127.0.0.1`, y comprueba la conexión. Si aMule muestra su asistente inicial, complétalo para configurar las redes eD2k o Kad. Desde **Ajustes → General → Abrir interfaz web de aMule** puedes acceder al navegador.
+La opción **Configurar automáticamente la conexión local con aMule** está activada por defecto. Si todavía no hay una contraseña de administrador de **amuleapi**, el instalador te pide que la elijas y la guarda en el Administrador de credenciales de Windows. Habilita las conexiones externas y el inicio de **amuleapi** en `127.0.0.1`, y comprueba la conexión. Si aMule muestra su asistente inicial, complétalo para configurar las redes eD2k o Kad. En **Ajustes → Conexiones** puedes probar TMDB y aMule y abrir la interfaz web de aMule.
 
 Para una instalación existente, MuleHub usa la contraseña del Administrador de credenciales de Windows. Si falta o aMule la rechaza, el instalador te pide la contraseña actual y la guarda tras comprobarla. Cuando aMule está abierto y requiere cambios, el instalador te permite cerrarlo y reintentar. Las instalaciones silenciosas solo usan las credenciales ya guardadas. Las configuraciones portables y las conexiones remotas se ajustan manualmente.
+
+Al abrir MuleHub con una conexión local, se inicia aMule minimizado si está instalado y su núcleo aún no está en marcha.
 
 En PowerShell, desde la raíz del proyecto y con Python 3.10 o posterior:
 
@@ -58,7 +60,7 @@ El instalador se genera en `dist`. Para que aparezca en el comprobador de actual
 
 Al estrechar la ventana, el menú lateral se reduce a iconos, las tarjetas se reducen y la ficha coloca el póster encima de la información. Los carruseles conservan el desplazamiento horizontal y la ficha se puede recorrer verticalmente.
 
-**Solicitudes** muestra primero las búsquedas pendientes y después las descargas activas de aMule. La tabla de descargas incluye tamaño, progreso, velocidad, fuentes y estado. Los errores aparecen en rojo, las tareas pendientes en ámbar y las activas en verde. La cola se consulta cada minuto mientras la página está abierta. Pulsa **Actualizar** para consultarla en ese momento. Las búsquedas resueltas y las descargas completadas se retiran de la vista. Si borras un archivo de la biblioteca, puedes volver a solicitarlo cuando ya no haya una descarga activa.
+**Solicitudes** contiene tres tablas con desplazamiento independiente: **Búsquedas**, **Descargas** y **Traslados a la biblioteca**. Arrastra los separadores para dar más espacio a una tabla. Las descargas de aMule muestran tamaño, progreso, velocidad, fuentes y estado. Los errores aparecen en rojo, las tareas pendientes en ámbar y las activas en verde. La cola se consulta cada minuto. Pulsa **Actualizar** para consultarla en ese momento. Al completarse una descarga local, su fila pasa a **Traslados a la biblioteca** si queda por asignar o mover.
 
 Si aMule indica que todas las fuentes conocidas de una descarga están bloqueadas por ID baja en ambos extremos, MuleHub lo muestra en **Solicitudes** y evita recomendar ese archivo de nuevo durante cinco minutos. aMule solo proporciona este estado para fuentes de archivos en cola.
 
@@ -66,11 +68,11 @@ Con el modo automático, si una descarga solicitada por MuleHub sigue sin fuente
 
 ## Biblioteca local
 
-En **Ajustes → General**, configura por separado **Carpeta de películas** y **Carpeta de series** con **Examinar…**. En **Ajustes → Escaneo de la biblioteca** puedes consultar los archivos detectados y pulsar **Escanear** después de añadir archivos manualmente. Si tenías una única ruta guardada, MuleHub seguirá mostrándola en la biblioteca hasta que configures las nuevas carpetas. Solo las nuevas carpetas sirven como destinos automáticos.
+En **Ajustes → Biblioteca**, configura por separado **Carpeta de películas** y **Carpeta de series** con **Examinar…**. Puedes comprobar el acceso a cada carpeta antes de guardar. **Escanear cambios** comprueba la fecha de modificación de las carpetas y reutiliza las entradas de las que siguen igual. Usa **Escaneo completo** para volver a enumerar todos los archivos, por ejemplo si el servidor de red no actualiza la fecha de sus carpetas. Si tenías una única ruta guardada, MuleHub seguirá mostrándola en la biblioteca hasta que configures las nuevas carpetas. Solo las nuevas carpetas sirven como destinos automáticos.
 
 MuleHub deduce títulos, años y episodios a partir de los nombres. Por ejemplo, reconoce `Películas/Alien (1979).mkv`, `Series/Friends/Friends.S01E02.mkv` y `Series/Friends/Temporada 1/02 - El del sonograma.mkv`. Los episodios se agrupan por serie y temporada. **Por revisar** reúne archivos de vídeo cuyo título o episodio no se ha podido deducir. La carpeta se guarda entre sesiones. El escaneo lee los nombres y los mantiene en el equipo, sin subir archivos a TMDB ni modificar la biblioteca.
 
-El catálogo muestra **Disponible** si una película coincide con un archivo local por título y, cuando se conoce en ambos lados, por año. Una serie local figura como **Completa** si tienes todos sus episodios emitidos en temporadas regulares, o **Incompleta** si falta alguno. Los especiales, episodios futuros y episodios sin fecha de emisión quedan fuera del cálculo. Para consultar en TMDB una serie local que todavía aparece como **Sin comprobar**, selecciona su nombre en **Ajustes → Escaneo de la biblioteca** y pulsa **Comprobar serie**.
+El catálogo muestra **Disponible** si una película coincide con un archivo local por título y, cuando se conoce en ambos lados, por año. Una serie local figura como **Completa** si tienes todos sus episodios emitidos en temporadas regulares, o **Incompleta** si falta alguno. Los especiales, episodios futuros y episodios sin fecha de emisión quedan fuera del cálculo. Para consultar en TMDB una serie local que todavía aparece como **Sin comprobar**, selecciona su nombre en **Ajustes → Biblioteca** y pulsa **Comprobar serie**.
 
 En el menú lateral, **Películas** y **Series** muestran los títulos disponibles en la biblioteca local, ordenados por título de forma predeterminada. El total de la sección activa aparece encima de los pósteres. En **Series** se incluyen las completas y las que tienen algún episodio. El buscador filtra los títulos locales de la sección activa. En **Descubrir** puedes explorar el catálogo de TMDB.
 
@@ -78,7 +80,14 @@ El botón **Filtros** también está disponible en **Películas** y **Series**. 
 
 MuleHub guarda el índice en `library-index.json` dentro de su carpeta de datos local. Al arrancar, reutiliza el índice si coincide con las carpetas configuradas y comprueba en segundo plano si hay cambios. El índice se actualiza al terminar el escaneo y al incorporar archivos.
 
-Para los títulos de la biblioteca que se identifican en TMDB, MuleHub guarda la ficha, los episodios disponibles en TMDB, la carátula y el fondo en una subcarpeta `.mulehub` junto a los archivos. Tras la primera consulta, esos datos se pueden leer sin conexión. Si la carpeta es de solo lectura, los metadatos obtenidos se pueden usar durante la sesión, pero no se pueden guardar allí.
+Para los títulos de la biblioteca identificados en TMDB, MuleHub guarda la ficha, la carátula y el fondo en una subcarpeta `.mulehub` junto a los archivos. Los episodios se guardan en archivos por temporada al abrirla o al comprobar en segundo plano si la serie está completa. La última temporada de una serie en emisión se vuelve a consultar cuando su copia lleva al menos 24 horas guardada. Si falla la conexión, MuleHub usa los datos locales disponibles. Los metadatos de versiones anteriores se pueden seguir leyendo.
+
+Si una subcarpeta queda inaccesible durante un escaneo, MuleHub conserva sus entradas registradas y actualiza las subcarpetas que sí pudo revisar. **Ajustes → Biblioteca** muestra las rutas con acceso incompleto, el progreso del escaneo y el resultado de la última pasada.
+
+### Pendiente de mejora del arranque
+
+- [ ] Cargar primero el índice de la biblioteca y los metadatos e imágenes ya guardados. Mostrar el catálogo local y sus pósteres sin esperar a que termine el escaneo ni a que responda TMDB. Cuando se haya cargado la biblioteca guardada, iniciar el escaneo en segundo plano e incorporar los cambios sin bloquear la navegación.
+  - Comprobación: al iniciar con una biblioteca ya escaneada y una ruta de red lenta, los títulos y pósteres guardados deben aparecer antes de que arranque el nuevo escaneo.
 
 Al incorporar una descarga solicitada o asignada manualmente, MuleHub usa el identificador de TMDB asociado a esa solicitud para guardar los metadatos tras el traslado.
 
@@ -93,9 +102,9 @@ Si el nombre de origen incluye una resolución reconocible, MuleHub la añade en
 
 El seguimiento se aplica a solicitudes nuevas hechas desde MuleHub. MuleHub conserva el archivo de origen si falta el destino, no puede identificar la descarga finalizada o ya existe un archivo con ese nombre. Los errores aparecen en **Solicitudes**.
 
-Al iniciar, MuleHub revisa aMule y escanea la biblioteca en paralelo. **Solicitudes → Descargas** muestra los archivos que se están moviendo, el progreso de copia y el tiempo restante estimado cuando hay datos suficientes. Después de cada traslado, MuleHub incorpora el archivo nuevo al índice y actualiza las marcas de películas, series y episodios. El botón **Escanear** permite revisar todas las carpetas y solicitar una comprobación inmediata de aMule.
+Al iniciar, MuleHub revisa aMule y escanea la biblioteca en paralelo. **Solicitudes → Traslados a la biblioteca** muestra los archivos pendientes, el progreso de copia y el tiempo restante estimado cuando hay datos suficientes. Después de cada traslado, MuleHub incorpora el archivo nuevo al índice y actualiza las marcas de películas, series y episodios.
 
-Los vídeos descargados directamente en aMule aparecen como **Completa · Sin asignar** mientras aMule los conserve en su lista de descargas. Selecciona uno y pulsa **Escanear fichero** para buscar su título en TMDB. Si eliges una serie, confirma temporada y episodio. MuleHub renombra el archivo y lo mueve a la carpeta de películas o de series configurada en Ajustes.
+Los vídeos descargados directamente en aMule aparecen como **Sin asignar** en **Traslados a la biblioteca** mientras aMule los conserve en su lista de descargas. Selecciona uno y pulsa **Escanear fichero** para buscar su título en TMDB. Si eliges una serie, confirma temporada y episodio. MuleHub renombra el archivo y lo mueve a la carpeta de películas o de series configurada en Ajustes.
 
 MuleHub reinicia dos registros al arrancar en `%LOCALAPPDATA%\MuleHub`. Ambos contienen solo los eventos de la sesión más reciente.
 
@@ -103,6 +112,14 @@ MuleHub reinicia dos registros al arrancar en `%LOCALAPPDATA%\MuleHub`. Ambos co
 - `mulehub-solicitudes.log` registra búsquedas manuales y automáticas, resultados, cambios de estado de las descargas, sustituciones y traslados a la biblioteca. Los avances observados al actualizar Solicitudes se agrupan en tramos de 5 puntos porcentuales.
 
 Los registros omiten credenciales, URLs y rutas de los archivos multimedia. Si MuleHub no puede escribir en esa carpeta, envía el diagnóstico a la terminal desde la que se inició.
+
+El registro de solicitudes incluye el tiempo y el número de resultados de cada variante de búsqueda de aMule.
+
+Para ejecutar las pruebas de regresión desde el entorno virtual:
+
+```powershell
+python -m unittest discover -s tests -v
+```
 
 La ficha de película reúne la imagen panorámica, el póster, el resumen, el reparto y las recomendaciones, según los datos disponibles en TMDB. Desde la cabecera puedes buscar el archivo en aMule. En las fichas de películas y series, **Ver tráiler** abre el reproductor de YouTube dentro de MuleHub y empieza a reproducir el vídeo. Haz clic fuera del panel o pulsa **Esc** para cerrarlo.
 

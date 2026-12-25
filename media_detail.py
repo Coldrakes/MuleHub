@@ -217,10 +217,8 @@ class MediaPage(QScrollArea):
         else:
             self.poster.setText("Sin póster")
 
-    def set_backdrop(self, data):
-        self.hero.backdrop = QPixmap()
-        if data:
-            self.hero.backdrop.loadFromData(data)
+    def set_backdrop(self, image):
+        self.hero.backdrop = QPixmap.fromImage(image) if image is not None else QPixmap()
         self.hero.update()
 
     def set_availability(self, state):
