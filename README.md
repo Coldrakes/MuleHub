@@ -64,6 +64,10 @@ Al estrechar la ventana, el menú lateral se reduce a iconos, las tarjetas se re
 
 Si aMule indica que todas las fuentes conocidas de una descarga están bloqueadas por ID baja en ambos extremos, MuleHub lo muestra en **Solicitudes** y evita recomendar ese archivo de nuevo durante cinco minutos. aMule solo proporciona este estado para fuentes de archivos en cola.
 
+MuleHub retira de aMule las búsquedas que crea cuando no encuentra ningún resultado compatible o cuando detecta que la descarga asociada ha terminado. Las búsquedas abiertas directamente en aMule y los resultados pendientes de revisar en MuleHub se conservan.
+
+- [ ] Verificar la retirada de pestañas y medir la memoria de aMule antes y después con un lote representativo.
+
 Con el modo automático, si una descarga solicitada por MuleHub sigue sin fuentes durante un minuto y aMule confirma que no ha recibido ningún byte, MuleHub la cancela antes de buscar una alternativa. Esta comprobación también cubre las descargas de MuleHub que aMule conserva al reiniciar. Si no encuentra otra, la solicitud queda como **Sin resultados**. Para otros bloqueos, MuleHub espera a que aMule acepte un reemplazo antes de cancelar el archivo anterior. Los archivos completados se conservan.
 
 ## Biblioteca local
@@ -84,10 +88,7 @@ Para los títulos de la biblioteca identificados en TMDB, MuleHub guarda la fich
 
 Si una subcarpeta queda inaccesible durante un escaneo, MuleHub conserva sus entradas registradas y actualiza las subcarpetas que sí pudo revisar. **Ajustes → Biblioteca** muestra las rutas con acceso incompleto, el progreso del escaneo y el resultado de la última pasada.
 
-### Pendiente de mejora del arranque
-
-- [ ] Cargar primero el índice de la biblioteca y los metadatos e imágenes ya guardados. Mostrar el catálogo local y sus pósteres sin esperar a que termine el escaneo ni a que responda TMDB. Cuando se haya cargado la biblioteca guardada, iniciar el escaneo en segundo plano e incorporar los cambios sin bloquear la navegación.
-  - Comprobación: al iniciar con una biblioteca ya escaneada y una ruta de red lenta, los títulos y pósteres guardados deben aparecer antes de que arranque el nuevo escaneo.
+Al iniciar con un índice existente, MuleHub carga primero la biblioteca guardada, incluidos los metadatos y pósteres accesibles en las carpetas configuradas. Después inicia el escaneo por cambios en segundo plano. Si todavía no hay un índice, realiza el primer escaneo al arrancar. Mientras la aplicación esté abierta, vuelve a escanear los cambios cada seis horas.
 
 Al incorporar una descarga solicitada o asignada manualmente, MuleHub usa el identificador de TMDB asociado a esa solicitud para guardar los metadatos tras el traslado.
 
@@ -102,9 +103,9 @@ Si el nombre de origen incluye una resolución reconocible, MuleHub la añade en
 
 El seguimiento se aplica a solicitudes nuevas hechas desde MuleHub. MuleHub conserva el archivo de origen si falta el destino, no puede identificar la descarga finalizada o ya existe un archivo con ese nombre. Los errores aparecen en **Solicitudes**.
 
-Al iniciar, MuleHub revisa aMule y escanea la biblioteca en paralelo. **Solicitudes → Traslados a la biblioteca** muestra los archivos pendientes, el progreso de copia y el tiempo restante estimado cuando hay datos suficientes. Después de cada traslado, MuleHub incorpora el archivo nuevo al índice y actualiza las marcas de películas, series y episodios.
+Al iniciar, MuleHub revisa aMule en segundo plano. **Solicitudes → Traslados a la biblioteca** muestra los archivos pendientes, el progreso de copia y el tiempo restante estimado cuando hay datos suficientes. Después de cada traslado, MuleHub incorpora el archivo nuevo al índice y actualiza las marcas de películas, series y episodios.
 
-Los vídeos descargados directamente en aMule aparecen como **Sin asignar** en **Traslados a la biblioteca** mientras aMule los conserve en su lista de descargas. Selecciona uno y pulsa **Escanear fichero** para buscar su título en TMDB. Si eliges una serie, confirma temporada y episodio. MuleHub renombra el archivo y lo mueve a la carpeta de películas o de series configurada en Ajustes.
+Los vídeos sin identificar de la carpeta de descargas completadas del aMule local aparecen como **Falta referencia** en **Traslados a la biblioteca**, aunque ya no estén en la cola de aMule. Selecciona uno y pulsa **Asignar película o episodio** para buscar su título en TMDB. Si eliges una serie, indica temporada y episodio. MuleHub renombra el archivo, lo mueve a la carpeta configurada en Ajustes y añade la referencia de TMDB a la biblioteca.
 
 MuleHub reinicia dos registros al arrancar en `%LOCALAPPDATA%\MuleHub`. Ambos contienen solo los eventos de la sesión más reciente.
 
@@ -114,6 +115,8 @@ MuleHub reinicia dos registros al arrancar en `%LOCALAPPDATA%\MuleHub`. Ambos co
 Los registros omiten credenciales, URLs y rutas de los archivos multimedia. Si MuleHub no puede escribir en esa carpeta, envía el diagnóstico a la terminal desde la que se inició.
 
 El registro de solicitudes incluye el tiempo y el número de resultados de cada variante de búsqueda de aMule.
+
+Activa **Ajustes → Descargas → Guardar resultados de búsquedas** para crear `mulehub-resultados-busqueda.log` en la misma carpeta. El registro opcional guarda cada consulta manual, automática o de sustitución, sus resultados, el orden de los candidatos y el archivo elegido. Cada línea es un objeto JSON y un identificador común enlaza los eventos de una búsqueda. Se puede abrir desde **Ajustes → Diagnóstico**. Incluye nombres de archivo para depuración y se renueva en la primera búsqueda registrada de cada sesión.
 
 Para ejecutar las pruebas de regresión desde el entorno virtual:
 
@@ -136,7 +139,9 @@ MuleHub busca usando los títulos traducido y original cuando se distinguen. Par
 
 Prioriza el idioma preferido, la presencia de fuentes completas y la resolución. En descargas automáticas y reemplazos exige una etiqueta del idioma elegido y usa español si el ajuste está vacío. El idioma y la resolución se estiman a partir del nombre.
 
-Con la descarga automática desactivada, la búsqueda también se realiza en segundo plano. En **Solicitudes**, selecciona la búsqueda y pulsa **Revisar resultados** para comparar hasta cinco candidatos antes de confirmar. Para pasar directamente a la descarga, activa **Descargar el mejor resultado sin confirmación** en **Ajustes**. Las peticiones de búsqueda duran solo durante la sesión. Al desactivar el ajuste, las solicitudes automáticas pendientes quedan en pausa. aMule conserva por separado las descargas que ya recibió.
+Con la descarga automática desactivada, la búsqueda también se realiza en segundo plano. En **Solicitudes**, selecciona la búsqueda y pulsa **Revisar resultados** para comparar los candidatos antes de confirmar. Para pasar directamente a la descarga, activa **Descargar el mejor resultado sin confirmación** en **Ajustes**.
+
+MuleHub guarda las solicitudes pendientes en `pending-requests.sqlite3`, dentro de su carpeta de datos. Al volver a abrirlo, continúa las solicitudes automáticas si la descarga automática está activada y vuelve a buscar los candidatos de las manuales pendientes, que siguen requiriendo confirmación. Las búsquedas canceladas se retiran y la cola de aMule se comprueba antes de añadir otro archivo.
 
 Con el modo automático disponible puedes usar **Solicitar serie completa** desde la cabecera de una serie o **Solicitar temporada** junto a una temporada. MuleHub busca los episodios emitidos, omite los que ya detecta en la biblioteca y evita solicitudes duplicadas. Las series completas abarcan las temporadas regulares. En **Solicitudes** puedes ver qué episodios están pendientes, cuáles se enviaron a aMule y cuáles no devolvieron resultados. aMule gestiona la transferencia.
 

@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QGroupBox, QLabel, QLineEdit, QPushButton, QScrollArea, QTabWidget, QVBoxLayout, QWidget,
 )
 
+from diagnostics import SEARCH_RESULTS_LOG
 from services import Catalog, Mule, ServiceError, validate_mule_url
 
 
@@ -31,6 +32,7 @@ class Preferences:
     resolution: str = RESOLUTIONS[0]
     auto_download: bool = False
     allow_other_languages: bool = False
+    save_search_results: bool = False
     library_directory: str = ""
     movies_directory: str = ""
     series_directory: str = ""
@@ -85,6 +87,7 @@ class PreferenceStore:
             resolution=resolution if resolution in RESOLUTIONS else RESOLUTIONS[0],
             auto_download=self.settings.value("auto_download", False, type=bool),
             allow_other_languages=self.settings.value("allow_other_languages", False, type=bool),
+            save_search_results=self.settings.value("save_search_results", False, type=bool),
             library_directory=self.settings.value("library_directory", "", type=str),
             movies_directory=self.settings.value("movies_directory", "", type=str),
             series_directory=self.settings.value("series_directory", "", type=str),
@@ -98,7 +101,7 @@ class PreferenceStore:
                 self.vault.set_password(self.service, self.account, data)
             except (KeyringError, OSError, pywintypes.error, ValueError):
                 raise ServiceError("No se pudieron guardar las credenciales en Windows.") from None
-        for key in ("url", "network", "language", "resolution", "auto_download", "allow_other_languages",
+        for key in ("url", "network", "language", "resolution", "auto_download", "allow_other_languages", "save_search_results",
                     "library_directory", "movies_directory", "series_directory"):
             self.settings.setValue(key, getattr(preferences, key))
         self.settings.sync()
@@ -136,6 +139,9 @@ class OptionsPage(QWidget):
         self.allow_other_languages = QCheckBox("Descargar en otros idiomas")
         self.allow_other_languages.setChecked(preferences.allow_other_languages)
         self.allow_other_languages.setToolTip("Si falta el idioma preferido, prioriza la versión original.")
+        self.save_search_results = QCheckBox("Guardar resultados de búsquedas")
+        self.save_search_results.setChecked(preferences.save_search_results)
+        self.save_search_results.setToolTip("Registra las consultas, los nombres de archivo y la selección para depuración.")
         self.movies_directory = QLineEdit(preferences.movies_directory)
         self.series_directory = QLineEdit(preferences.series_directory)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
@@ -169,6 +175,7 @@ class OptionsPage(QWidget):
         language_order.setObjectName("muted")
         self.allow_other_languages.toggled.connect(language_order.setVisible)
         downloads.addRow(language_order)
+        downloads.addRow(self.save_search_results)
         language_order.setVisible(preferences.allow_other_languages)
         self.open_web_button = QPushButton("Abrir interfaz web de aMule")
         self.open_web_button.setToolTip("Activa amuleapi y configura su contraseña Admin en los controles remotos de aMule.")
@@ -235,6 +242,7 @@ class OptionsPage(QWidget):
         for label, filename in (
             ("Abrir registro de errores", "mulehub.log"),
             ("Abrir registro de solicitudes", "mulehub-solicitudes.log"),
+            ("Abrir resultados de búsquedas", SEARCH_RESULTS_LOG),
         ):
             button = QPushButton(label)
             button.clicked.connect(lambda _checked, path=directory / filename: self.open_log(path))
@@ -316,6 +324,7 @@ class OptionsPage(QWidget):
         self.resolution.setCurrentText(preferences.resolution)
         self.auto_download.setChecked(preferences.auto_download)
         self.allow_other_languages.setChecked(preferences.allow_other_languages)
+        self.save_search_results.setChecked(preferences.save_search_results)
         self.movies_directory.setText(preferences.movies_directory)
         self.series_directory.setText(preferences.series_directory)
         self.message.clear()
@@ -340,6 +349,7 @@ class OptionsPage(QWidget):
             resolution=self.resolution.currentText(),
             auto_download=self.auto_download.isChecked(),
             allow_other_languages=self.allow_other_languages.isChecked(),
+            save_search_results=self.save_search_results.isChecked(),
             library_directory="" if movies or series else self.preferences.library_directory,
             movies_directory=movies,
             series_directory=series,

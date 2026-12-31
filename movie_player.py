@@ -4,6 +4,7 @@ from PySide6.QtMultimedia import QAudioOutput, QMediaMetaData, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QGraphicsVideoItem
 from PySide6.QtWidgets import QApplication, QBoxLayout, QComboBox, QGraphicsScene, QGraphicsView, QHBoxLayout, QLabel, QPushButton, QSlider, QVBoxLayout, QWidget
 
+from diagnostics import logger
 from player_overlay import PlayerOverlay
 
 
@@ -20,6 +21,7 @@ class MoviePlayer(PlayerOverlay):
         self.movie_title = title
         self.entries = entries
         self.previous_window_state = None
+        self.closing_player = False
 
         self.media = QMediaPlayer(self)
         self.audio = QAudioOutput(self)
@@ -300,6 +302,8 @@ class MoviePlayer(PlayerOverlay):
                 field.setEnabled(bool(tracks))
 
     def update_status(self, status):
+        if self.closing_player:
+            return
         if status == QMediaPlayer.MediaStatus.LoadingMedia:
             self.status.setText("Cargando vídeo…")
             self.status.show()
@@ -307,7 +311,10 @@ class MoviePlayer(PlayerOverlay):
             self.status.hide()
         self.position_controls()
 
-    def show_error(self, _error, message):
+    def show_error(self, error, message):
+        if self.closing_player:
+            return
+        logger.warning("Error de reproducción local: qt=%s", error.name)
         self.set_video_playing(False)
         self.status.setText(f"No se pudo reproducir el archivo. {message}")
         self.status.show()
@@ -316,6 +323,7 @@ class MoviePlayer(PlayerOverlay):
         self.reveal_controls()
 
     def closeEvent(self, event):
+        self.closing_player = True
         self.media.stop()
         self.media.setSource(QUrl())
         self.restore_window()

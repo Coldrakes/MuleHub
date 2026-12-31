@@ -85,14 +85,14 @@ QListWidget {
 QTreeWidget { background: #141b29; border: 1px solid #293749; border-radius: 8px; }
 QTreeWidget::item { min-height: 32px; }
 QTreeWidget::item:selected { background: #263a48; }
-QTableWidget#requestTable {
+QTableView#requestTable {
     background: #151d2b;
     alternate-background-color: #1b2535;
     selection-background-color: #293d51;
     gridline-color: #2a3648;
     border: 1px solid #334359;
 }
-QTableWidget#requestTable::item { padding: 2px 6px; }
+QTableView#requestTable::item { padding: 2px 6px; }
 QFrame#queueSection { background: #111a28; border: 1px solid #2a384c; border-radius: 8px; }
 QLabel#queueSectionHeading { color: #e6effc; font-weight: 650; }
 QPushButton#queueSectionAction { padding: 4px 10px; }

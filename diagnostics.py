@@ -3,12 +3,17 @@ import json
 import logging
 import sqlite3
 import sys
+from datetime import datetime
 from pathlib import Path
 
 
 logger = logging.getLogger("mulehub")
 requests_logger = logging.getLogger("mulehub.requests")
 requests_logger.propagate = False
+search_results_logger = logging.getLogger("mulehub.search_results")
+search_results_logger.propagate = False
+SEARCH_RESULTS_LOG = "mulehub-resultados-busqueda.log"
+REQUESTS_LOG = "mulehub-solicitudes.log"
 
 
 def configure_diagnostics(directory):
@@ -17,7 +22,7 @@ def configure_diagnostics(directory):
     formatter = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
     for channel, filename, level in (
         (logger, "mulehub.log", logging.WARNING),
-        (requests_logger, "mulehub-solicitudes.log", logging.INFO),
+        (requests_logger, REQUESTS_LOG, logging.INFO),
     ):
         try:
             directory.mkdir(parents=True, exist_ok=True)
@@ -28,6 +33,35 @@ def configure_diagnostics(directory):
         channel.addHandler(handler)
         channel.setLevel(level)
         channel.propagate = False
+    search_results_logger.addHandler(logging.FileHandler(
+        directory / SEARCH_RESULTS_LOG, mode="w", encoding="utf-8", delay=True,
+    ))
+    search_results_logger.setLevel(logging.INFO)
+
+
+def clear_request_logs(directory):
+    failures = []
+    for channel, filename in ((requests_logger, REQUESTS_LOG), (search_results_logger, SEARCH_RESULTS_LOG)):
+        handler = next((handler for handler in channel.handlers if isinstance(handler, logging.FileHandler)), None)
+        if handler is not None:
+            handler.acquire()
+        try:
+            if handler is not None and handler.stream is not None:
+                handler.flush()
+                handler.stream.seek(0)
+                handler.stream.truncate()
+            else:
+                path = directory / filename
+                if path.exists():
+                    with path.open("w", encoding="utf-8"):
+                        pass
+        except OSError as error:
+            record_error("Limpieza de registros de solicitudes", error)
+            failures.append(filename)
+        finally:
+            if handler is not None:
+                handler.release()
+    return failures
 
 
 def record_request(event, **fields):
@@ -35,6 +69,17 @@ def record_request(event, **fields):
     requests_logger.info("%s %s", event, json.dumps(
         {key: value for key, value in fields.items() if value is not None}, ensure_ascii=False,
     ))
+
+
+def record_search_debug(event, search_id, **fields):
+    if not search_id:
+        return
+    entry = {"timestamp": datetime.now().astimezone().isoformat(timespec="milliseconds"),
+             "event": event, "search_id": search_id, **fields}
+    try:
+        search_results_logger.info("%s", json.dumps(entry, ensure_ascii=False))
+    except OSError as error:
+        record_error("Guardado de resultados de búsqueda", error)
 
 
 def report_unhandled_error(error_type, error, traceback):

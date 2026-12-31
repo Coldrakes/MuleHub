@@ -3,13 +3,14 @@ import re
 import time
 import unicodedata
 from copy import deepcopy
-from pathlib import PurePath
+from pathlib import PurePath, PureWindowsPath
 from threading import Lock
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
+from uuid import uuid4
 
-from diagnostics import record_request
+from diagnostics import record_error, record_request, record_search_debug
 
 
 class ServiceError(Exception):
@@ -214,13 +215,13 @@ def matches_episode(suffix, episode):
 def advertised_names(rows):
     for row in rows:
         yield row
-        for alternate in row.get("alternate_names", []):
+        for alternate in row.get("alternate_names") or ():
             yield {
                 **row, "name": alternate["name"], "ecid": alternate["ecid"],
             }
 
 
-SPANISH_TAGS = {"castellano", "espanol", "spanish", "spa", "esp", "cast", "latino", "latam"}
+SPANISH_TAGS = {"castellano", "espanol", "spanish", "spa", "esp", "espa", "cast", "latino", "latam"}
 AUDIO_LANGUAGE_TAGS = (
     SPANISH_TAGS | {"es"},
     {"en", "eng", "english", "ingles"},
@@ -237,9 +238,23 @@ SUBTITLE_TAGS = {"sub", "subs", "subtitulos", "subtitles", "subtitulado", "subbe
 SPANISH_AUDIO_CODEC = re.compile(r"\b(?:es (?:dts|e?ac ?3|aac)|(?:dts|e?ac ?3|aac) es)\b")
 RELEASE_YEAR = re.compile(r"\b(?:19|20)\d{2}\b")
 RELEASE_PREFIX = re.compile(r"^(?:web ?(?:dl|rip)|blu ?ray|b[dr]rip|hdtv|remux|m?(?:720|1080|2160)p)\b")
+THEATRICAL_RELEASE = re.compile(r"\b(?:camrip|telesync|hdcam|hdts)\b|\b(?:ts (?:m?\d{3,4}p|uhd|4k)|m?\d{3,4}p ts)\b")
+TITLE_LANGUAGE_PATTERNS = {
+    "castellano": r"\b(?:la noche|el fin|el hombre|la mujer|los juegos|las aventuras|y esposa|del mago|corazones|asesinato|pelicula)\b",
+    "french": r"\b(?:l homme|les aventures|le retour|la nuit|les traces|au revoir|du monde|et les)\b",
+    "italian": r"\b(?:il ritorno|la notte|della|delle|gli|avventure|uccisione)\b",
+    "german": r"\b(?:der|die|das) (?:mann|frau|nacht|reise|geschichte|ruckkehr)\b|\bund die\b",
+    "portuguese": r"\b(?:a noite|o homem|as aventuras|coracoes|assassinato|do mundo|nao)\b",
+    "japanese": r"[\u3040-\u30ff]",
+    "korean": r"[\uac00-\ud7af]",
+    "chinese": r"[\u4e00-\u9fff]",
+    "russian": r"[а-я]",
+}
 
 
 def matches_language(suffix, language):
+    suffix = re.sub(r"\btitulo(?: original)? en (?:espanol|castellano|ingles|frances|italiano|aleman|portugues)\b",
+                    "", suffix)
     preferred = normalize(language)
     if not preferred:
         return False
@@ -248,10 +263,35 @@ def matches_language(suffix, language):
     tags = next((tags for tags in AUDIO_LANGUAGE_TAGS if preferred in tags), {preferred})
     for tag in tags - {"es"}:
         for match in re.finditer(rf"(?<!\w){re.escape(tag)}(?!\w)", suffix):
-            neighbors = suffix[:match.start()].split()[-1:] + suffix[match.end():].split()[:1]
+            following = suffix[match.end():].split()[:1]
+            if (len(tag) == 2 or tag == "por") and following and not (
+                    any(following[0] in group for group in AUDIO_LANGUAGE_TAGS)
+                    or RELEASE_PREFIX.match(following[0])):
+                # Evita leer preposiciones del título como códigos de audio.
+                continue
+            neighbors = suffix[:match.start()].split()[-1:] + following
             if not SUBTITLE_TAGS.intersection(neighbors):
                 return True
     return False
+
+
+def has_identified_audio(suffix):
+    return any(matches_language(suffix, language) for language in (
+        "castellano", "english", "french", "italian", "german", "portuguese",
+        "japanese", "korean", "chinese", "russian", "vo",
+    ))
+
+
+def title_language_match(stem, language):
+    preferred = normalize(language)
+    if preferred == "es":
+        preferred = "castellano"
+    # El nombre inglés o neutro no aporta evidencia suficiente sobre el audio.
+    matches = [
+        key for key, pattern in TITLE_LANGUAGE_PATTERNS.items()
+        if re.search(pattern, stem) and not (key == "chinese" and re.search(TITLE_LANGUAGE_PATTERNS["japanese"], stem))
+    ]
+    return len(matches) == 1 and any(preferred in tags and matches[0] in tags for tags in AUDIO_LANGUAGE_TAGS)
 
 
 def release_suffix(name, variants, release_year):
@@ -273,6 +313,7 @@ def release_suffix(name, variants, release_year):
 def ranked_results(rows, item, episode=None, language="", resolution="1080p", *,
                    require_language=False, allow_redownload=False, allow_other_languages=False):
     candidates = []
+    foreign_hashes = set()
     title_variants = media_search_titles(item)
     for row in advertised_names(rows):
         name = row["name"]
@@ -287,7 +328,7 @@ def ranked_results(rows, item, episode=None, language="", resolution="1080p", *,
             continue
         release_year = year(item) if episode is None else ""
         stem, suffix, leading_year = release_suffix(name, title_variants, release_year)
-        if not stem or {"camrip", "telesync", "hdcam"} & set(suffix.split()):
+        if not stem or THEATRICAL_RELEASE.search(suffix):
             continue
         if episode is not None:
             if not matches_episode(suffix, episode):
@@ -303,14 +344,20 @@ def ranked_results(rows, item, episode=None, language="", resolution="1080p", *,
         if sources["total"] < 1:
             continue
         language_match = matches_language(suffix, language)
-        if require_language and not allow_other_languages and not language_match:
-            continue
-        original_match = allow_other_languages and (
+        original_match = (
             matches_language(suffix, item.get("original_language") or "") or matches_language(suffix, "vo")
         )
+        identified = language_match or original_match or has_identified_audio(suffix)
+        inferred = not identified and title_language_match(stem, language)
+        if identified and not language_match:
+            foreign_hashes.add(row["hash"].lower())
+        if require_language and not allow_other_languages and identified and not language_match:
+            continue
         score = (
             language_match,
-            original_match,
+            inferred,
+            allow_other_languages and original_match,
+            allow_other_languages and identified,
             sources["complete"] > 0,
             bool({resolution, f"m{resolution}"} & set(stem.split())),
             sources["complete"],
@@ -319,8 +366,11 @@ def ranked_results(rows, item, episode=None, language="", resolution="1080p", *,
         candidates.append((score, row))
     candidates.sort(key=lambda candidate: candidate[0], reverse=True)
     unique = {}
-    for _, row in candidates:
-        unique.setdefault(row["hash"].lower(), row)
+    for score, row in candidates:
+        digest = row["hash"].lower()
+        if not (require_language and not score[0] and digest in foreign_hashes
+                and (score[1] or not allow_other_languages)):
+            unique.setdefault(digest, row)
     return list(unique.values())
 
 
@@ -347,10 +397,14 @@ class Mule:
     queue_snapshots = {}
     queue_generation = 0
     productive_fallbacks = {}
+    broad_episode_history = {}
     source_checks = {}
 
     def __init__(self, url, password, stop_event=None):
         self.stop_event = stop_event
+        self.search_trace = None
+        self.started_searches = []
+        self.search_empty_reason = ""
         check_cancelled(stop_event)
         validate_mule_url(url)
         if not password:
@@ -469,10 +523,123 @@ class Mule:
         # El núcleo admite una sola búsqueda eD2k activa, incluida la parte eD2k de «all».
         while not self.search_lock.acquire(timeout=0.25):
             check_cancelled(self.stop_event)
+        started = time.monotonic()
+        rows = None
+        failure = None
         try:
-            return self.collect_search_results(query, network)
+            rows = self.collect_search_results(query, network)
+            return rows
+        except ServiceError as error:
+            failure = "cancelled" if isinstance(error, OperationCancelled) else error.reason or error.status or "service_error"
+            raise
         finally:
             self.search_lock.release()
+            if self.search_trace:
+                record_search_debug(
+                    "query", self.search_trace, query=query, network=network,
+                    duration_ms=round((time.monotonic() - started) * 1000), error=failure,
+                    results=[self.search_log_row(row) for row in rows if isinstance(row, dict)] if rows is not None else None,
+                )
+
+    @staticmethod
+    def search_log_row(row):
+        sources = row.get("sources")
+        if not isinstance(sources, dict):
+            sources = {}
+        name = row.get("name")
+        return {
+            "name": PureWindowsPath(name).name if isinstance(name, str) else "", "hash": row.get("hash"),
+            "size_bytes": row.get("size_bytes"), "sources": sources.get("total"),
+            "complete_sources": sources.get("complete"), "already_downloaded": bool(row.get("already_downloaded")),
+            "alternate_names": [PureWindowsPath(alias["name"]).name for alias in row.get("alternate_names") or ()
+                                if isinstance(alias, dict) and isinstance(alias.get("name"), str)],
+        }
+
+    def record_search_selection(self, row):
+        if self.search_trace:
+            record_search_debug("selected", self.search_trace, file=self.search_log_row(row))
+
+    def record_ranked_results(self, rows):
+        if self.search_trace:
+            record_search_debug("ranked", self.search_trace, results=[self.search_log_row(row) for row in rows])
+        if not rows:
+            self.clear_started_searches()
+        return rows
+
+    def clear_started_searches(self):
+        self.delete_searches(self.started_searches)
+        self.started_searches.clear()
+
+    def previous_search_results(self, searches):
+        if not searches:
+            return [], []
+        current = {
+            row["search_id"]: (row.get("started_at"), row.get("query"), row.get("type"))
+            for row in self.call("search")["searches"]
+        }
+        rows = []
+        reusable = []
+        for search in searches:
+            search_id, *identity = search
+            if current.get(search_id) != tuple(identity):
+                continue
+            try:
+                page = self.call(f"search/{search_id}/results?limit=500")
+            except ServiceError as error:
+                if error.status == 404:
+                    continue
+                raise
+            reusable.append(search)
+            rows.extend(page["results"])
+        return rows, reusable
+
+    def delete_searches(self, searches):
+        if not searches:
+            return set()
+        try:
+            # La limpieza también se ejecuta tras una cancelación, con un plazo corto.
+            response = request(self.base + "search", self.token, timeout=5)
+        except ServiceError as error:
+            record_error("Consulta de búsquedas para limpieza en aMule", error)
+            return set()
+        if not isinstance(response, dict) or not isinstance(response.get("searches"), list):
+            return set()
+        current = {row["search_id"]: row for row in response["searches"]}
+        resolved = set()
+        for search in searches:
+            search_id, started_at, query, network = search
+            row = current.get(search_id)
+            if row is None or (row.get("started_at"), row.get("query"), row.get("type")) != (started_at, query, network):
+                resolved.add(search)
+                continue
+            try:
+                request(f"{self.base}search/{search_id}", self.token, method="DELETE", timeout=5)
+            except ServiceError as error:
+                if error.status != 404:
+                    record_error("Retirada de búsqueda en aMule", error)
+                    continue
+            else:
+                record_request("amule_search_removed", search_id=search_id)
+            resolved.add(search)
+        return resolved
+
+    def broad_query_recently_missed(self, key, episode):
+        with self.blocked_lock:
+            cached = self.broad_episode_history.get(key)
+        return bool(cached and time.monotonic() - cached[0] < 600 and episode not in cached[1])
+
+    def remember_broad_query(self, key, rows):
+        # Solo se conserva qué episodios aparecieron. Las fuentes y los identificadores de resultados se vuelven a consultar.
+        markers = set()
+        for row in advertised_names(rows):
+            for marker in EPISODE_MARKER.finditer(normalize(PurePath(row["name"]).stem)):
+                numbers = marker.groups()[:2] if marker[1] else marker.groups()[2:]
+                markers.add(tuple(map(int, numbers)))
+        with self.blocked_lock:
+            self.broad_episode_history.pop(key, None)
+            self.broad_episode_history[key] = time.monotonic(), markers
+            if len(self.broad_episode_history) > 24:
+                self.broad_episode_history.pop(next(iter(self.broad_episode_history)))
 
     def collect_search_results(self, query, network):
         try:
@@ -485,7 +652,11 @@ class Mule:
                         f"aMule aún no está conectado a {disconnected}.", 503, "network_disconnected",
                     ) from None
             raise
-        path = f"search/{int(started['search_id'])}"
+        search_id = int(started["search_id"])
+        if started.get("started_at"):
+            self.started_searches.append((search_id, started["started_at"], started.get("query", query),
+                                          started.get("type", network)))
+        path = f"search/{search_id}"
         deadline = time.monotonic() + 50
         active = True
         try:
@@ -534,7 +705,16 @@ class Mule:
         return ""
 
     def find_media(self, item, episode, network, language, resolution, *,
-                   exclude=(), require_language=False, allow_redownload=False, allow_other_languages=False):
+                   exclude=(), require_language=False, allow_redownload=False, allow_other_languages=False,
+                   search_log_mode=None, removed_downloads=()):
+        self.search_trace = uuid4().hex if search_log_mode else None
+        self.search_empty_reason = ""
+        if self.search_trace:
+            record_search_debug(
+                "started", self.search_trace, mode=search_log_mode, kind=item["media_type"], tmdb_id=item.get("id"),
+                season=episode[0] if episode else None, episode=episode[1] if episode else None,
+                language=language, resolution=resolution, allow_other_languages=allow_other_languages,
+            )
         names = media_search_titles(item)
         if episode is None:
             batches = (names, tuple(f"{name} {year(item)}".strip() for name in names))
@@ -543,16 +723,47 @@ class Mule:
         rows = {}
         ranked = []
         searched = set()
+        logged_exclusions = set()
+        removed_downloads = set(removed_downloads)
+        release_year = year(item) if episode is None else ""
+
+        def rank_found():
+            return ranked_results(
+                self.exclude_blocked_sources(row for (digest, _), row in rows.items() if digest not in exclude),
+                item, episode, language, resolution,
+                require_language=require_language, allow_redownload=allow_redownload,
+                allow_other_languages=allow_other_languages,
+            )
+
+        def preferred_language(row):
+            stem, suffix, _ = release_suffix(row["name"], names, release_year)
+            return matches_language(suffix, language) or (
+                not has_identified_audio(suffix)
+                and not matches_language(suffix, item.get("original_language") or "")
+                and title_language_match(stem, language)
+            )
+
+        def ready_candidate(candidates):
+            if not candidates:
+                return False
+            best = candidates[0]
+            quality = video_resolution(best["name"])
+            return (best["sources"]["complete"] >= 2 and (not quality or quality == resolution)
+                    and preferred_language(best))
+
         networks = (network, "all", "kad") if network == "global" else (network,)
         for search_network in networks:
             try:
+                fast_episode = episode is not None and require_language and search_network == "global" and len(batches) > 1
                 strategy = (self.base, episode is not None, search_network)
                 with self.blocked_lock:
                     preferred_batch = self.productive_fallbacks.get(strategy)
                 order = list(range(len(batches)))
+                if fast_episode:
+                    order[:2] = [1, 0]
                 if require_language and preferred_batch in order[2:]:
                     order.remove(preferred_batch)
-                    order.insert(1, preferred_batch)
+                    order.insert(2 if fast_episode else 1, preferred_batch)
                 for batch_index in order:
                     batch = batches[batch_index]
                     for title_variant, query in enumerate(batch):
@@ -560,30 +771,81 @@ class Mule:
                         if key in searched:
                             continue
                         searched.add(key)
-                        for row in self.search_media_query(query, search_network, episode,
-                                                           batch=batch_index, title_variant=title_variant):
-                            rows[row["hash"].lower(), row["name"]] = row
-                    eligible = [row for (digest, _), row in rows.items() if digest not in exclude]
-                    ranked = ranked_results(
-                        self.exclude_blocked_sources(eligible), item, episode, language, resolution,
-                        require_language=require_language, allow_redownload=allow_redownload,
-                        allow_other_languages=allow_other_languages,
-                    )
+                        broad_key = ((self.base, *key)
+                                     if episode is not None and require_language and query in names else None)
+                        if broad_key and self.broad_query_recently_missed(broad_key, episode):
+                            record_request("search_skipped_recent_miss", network=search_network, batch=batch_index)
+                            record_search_debug("query_skipped", self.search_trace, query=query,
+                                                network=search_network, reason="recent_episode_absence")
+                            continue
+                        found = self.search_media_query(query, search_network, episode,
+                                                        batch=batch_index, title_variant=title_variant)
+                        if broad_key and found:
+                            self.remember_broad_query(broad_key, found)
+                        for row in found:
+                            digest = row["hash"].lower()
+                            if self.search_trace and digest in exclude and digest not in logged_exclusions:
+                                logged_exclusions.add(digest)
+                                record_search_debug("candidate_excluded", self.search_trace,
+                                                    reason=("removed_download" if digest in removed_downloads
+                                                            else "excluded_hash"),
+                                                    file=self.search_log_row(row))
+                            rows[digest, row["name"]] = row
+                        if require_language and search_network == "global" and batch_index in (0, 1) and any(
+                                row["sources"]["complete"] >= 2 for row in found):
+                            ranked = rank_found()
+                            if ready_candidate(ranked):
+                                record_request("search_early_match", network=search_network, batch=batch_index,
+                                               title_variant=title_variant,
+                                               complete_sources=ranked[0]["sources"]["complete"])
+                                return self.record_ranked_results(ranked)
+                    ranked = rank_found()
+                    if fast_episode and batch_index == 1:
+                        # Comprueba también el formato canónico si la primera tanda solo ofrece alternativas.
+                        continue
                     if ranked and ranked[0]["sources"]["complete"] > 0:
-                        _, suffix, _ = release_suffix(ranked[0]["name"], names, year(item) if episode is None else "")
-                        if not allow_other_languages or matches_language(suffix, language):
+                        if not require_language or preferred_language(ranked[0]):
                             if require_language and batch_index:
                                 with self.blocked_lock:
                                     self.productive_fallbacks[strategy] = batch_index
                                     if len(self.productive_fallbacks) > 24:
                                         self.productive_fallbacks.pop(next(iter(self.productive_fallbacks)))
-                            return ranked
+                            return self.record_ranked_results(ranked)
                 if search_network == "all":
                     break
             except ServiceError as error:
                 if search_network == network or (error.status != 400 and error.reason != "network_disconnected"):
+                    self.clear_started_searches()
                     raise
-        return ranked
+            except (OperationCancelled, KeyError, TypeError, ValueError):
+                self.clear_started_searches()
+                raise
+        if require_language and not ranked:
+            excluded_rows = [row for (digest, _), row in rows.items() if digest in exclude]
+            discarded = ranked_results(
+                excluded_rows, item, episode, language, resolution, require_language=True,
+                allow_redownload=allow_redownload, allow_other_languages=allow_other_languages,
+            )
+            other_languages = []
+            if not allow_other_languages:
+                available = self.exclude_blocked_sources(
+                    row for (digest, _), row in rows.items() if digest not in exclude
+                )
+                other_languages = ranked_results(
+                    available, item, episode, language, resolution, require_language=True,
+                    allow_redownload=allow_redownload, allow_other_languages=True,
+                )
+            if other_languages:
+                self.search_empty_reason = "other_language"
+            elif discarded:
+                self.search_empty_reason = "no_new_candidates"
+            record_request("search_empty", reason=self.search_empty_reason or "no_compatible_candidates",
+                           other_language=len(other_languages), excluded=len(discarded))
+            if self.search_trace:
+                for row in other_languages:
+                    record_search_debug("candidate_excluded", self.search_trace, reason="other_language",
+                                        file=self.search_log_row(row))
+        return self.record_ranked_results(ranked)
 
     def search_media_query(self, query, network, episode, *, batch=None, title_variant=None):
         started = time.monotonic()

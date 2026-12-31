@@ -11,6 +11,7 @@ from pathlib import Path
 from queue import SimpleQueue
 from tempfile import NamedTemporaryFile
 from urllib.parse import urlsplit
+from uuid import NAMESPACE_URL, uuid5
 
 from diagnostics import describe_error, record_error, record_request
 from library import LibraryEntry, scan_libraries
@@ -112,11 +113,22 @@ class Organizer:
                 problem TEXT NOT NULL DEFAULT '', tmdb_id INTEGER, PRIMARY KEY (server, hash)
             )
         """)
-        if "tmdb_id" not in {column["name"] for column in connection.execute("PRAGMA table_info(transfers)")}:
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS download_searches (
+                server TEXT NOT NULL, hash TEXT NOT NULL, search_id INTEGER NOT NULL,
+                started_at INTEGER NOT NULL, query TEXT NOT NULL, network TEXT NOT NULL,
+                PRIMARY KEY (server, hash, search_id, started_at, query, network)
+            )
+        """)
+        columns = {column["name"] for column in connection.execute("PRAGMA table_info(transfers)")}
+        if not {"tmdb_id", "source_name"} <= columns:
             with connection:
                 connection.execute("BEGIN IMMEDIATE")
-                if "tmdb_id" not in {column["name"] for column in connection.execute("PRAGMA table_info(transfers)")}:
+                columns = {column["name"] for column in connection.execute("PRAGMA table_info(transfers)")}
+                if "tmdb_id" not in columns:
                     connection.execute("ALTER TABLE transfers ADD COLUMN tmdb_id INTEGER")
+                if "source_name" not in columns:
+                    connection.execute("ALTER TABLE transfers ADD COLUMN source_name TEXT NOT NULL DEFAULT ''")
         return connection
 
     def scan_library(self, locations, previous=None, report_progress=None, *, cancel=None, incremental=False):
@@ -141,6 +153,7 @@ class Organizer:
         ])
 
     def enqueue(self, mule, row, item, episode):
+        mule.record_search_selection(row)
         server = mule.base
         file_hash = row["hash"].lower()
         season, number = episode or (None, None)
@@ -148,6 +161,7 @@ class Organizer:
                      "season": season, "episode": number}
         if not local_server(server):
             mule.download(file_hash, row.get("ecid"))
+            self.track_download_searches(mule, file_hash)
             record_request("download_queued", **reference)
             return
         with closing(self.connect()) as connection, connection:
@@ -172,6 +186,52 @@ class Organizer:
                 (server, file_hash),
             )
         record_request("download_queued", **reference)
+        self.track_download_searches(mule, file_hash)
+
+    def track_download_searches(self, mule, file_hash):
+        if not mule.started_searches:
+            return
+        try:
+            with closing(self.connect()) as connection, connection:
+                connection.executemany(
+                    "INSERT OR IGNORE INTO download_searches VALUES (?, ?, ?, ?, ?, ?)",
+                    ((mule.base, file_hash, *search) for search in mule.started_searches),
+                )
+        except (OSError, sqlite3.Error) as error:
+            record_error("Seguimiento de búsquedas de una descarga", error)
+            return
+        mule.started_searches.clear()
+
+    def searches_for_download(self, server, file_hash):
+        if not self.database.is_file():
+            return []
+        with closing(self.connect()) as connection:
+            return [tuple(row) for row in connection.execute(
+                """SELECT search_id, started_at, query, network FROM download_searches
+                   WHERE server=? AND hash=? ORDER BY started_at DESC, search_id DESC""",
+                (server, file_hash),
+            )]
+
+    def clean_download_searches(self, mule, downloads):
+        states = {row["hash"].lower(): row.get("status") for row in downloads}
+        with closing(self.connect()) as connection:
+            pending = connection.execute(
+                """SELECT searches.hash, search_id, started_at, query, network, transfers.moved
+                   FROM download_searches AS searches LEFT JOIN transfers USING (server, hash)
+                   WHERE searches.server=?""",
+                (mule.base,),
+            ).fetchall()
+            ready = {
+                tuple(row)[1:5] for row in pending
+                if states.get(row["hash"]) == "completed" or (row["moved"] and row["hash"] not in states)
+            }
+            resolved = mule.delete_searches(ready)
+            with connection:
+                connection.executemany(
+                    """DELETE FROM download_searches
+                       WHERE server=? AND search_id=? AND started_at=? AND query=? AND network=?""",
+                    ((mule.base, *search) for search in resolved),
+                )
 
     def accepted(self, server, file_hash):
         if not self.database.is_file():
@@ -216,22 +276,91 @@ class Organizer:
             and Path(row["name"]).suffix.lower() in VIDEO_EXTENSIONS
         }
 
-    def assign_completed(self, preferences, digest, item, episode):
+    def incoming_directory(self, mule):
+        configured = mule.call("categories/0").get("save_path")
+        if not configured or not Path(configured).is_absolute():
+            return None
+        return Path(configured).resolve(strict=True)
+
+    @staticmethod
+    def incoming_file(directory, name):
+        if (directory is None or not name or re.search(r'[<>:"/\\|?*\x00-\x1f]', name)
+                or Path(name).suffix.lower() not in VIDEO_EXTENSIONS):
+            return None
+        source = directory / name
+        details = source.lstat()
+        if not stat.S_ISREG(details.st_mode) or not details.st_size:
+            return None
+        identity = f"{source.as_uri()}|{details.st_size}|{details.st_mtime_ns}|{details.st_ino}"
+        return {"hash": f"incoming:{uuid5(NAMESPACE_URL, identity).hex}", "name": name,
+                "directory": str(directory), "size_bytes": details.st_size, "status": "completed",
+                "source_identity": file_identity(details)}
+
+    def incoming_downloads(self, mule, rows, tracked=None):
+        if not local_server(mule.base):
+            return []
+        directory = self.incoming_directory(mule)
+        if directory is None:
+            return []
+        queued_names = {row["name"].casefold() for row in rows}
+        files = {}
+        for path in directory.iterdir():
+            if path.name.casefold() in queued_names:
+                continue
+            try:
+                info = self.incoming_file(directory, path.name)
+            except FileNotFoundError:
+                continue
+            if info:
+                files[path.name, info["size_bytes"]] = info
+        queued_hashes = {row["hash"].lower() for row in rows}
+        pending = {digest for digest, entry in (tracked or {}).items() if not entry["moved"]
+                   and not digest.startswith("incoming:")} - queued_hashes
+        if files and pending:
+            try:
+                shared = mule.call("shared")["shared"]
+                for entry in shared:
+                    digest = entry["hash"].lower()
+                    key = entry["name"], entry["size_bytes"]
+                    if digest not in pending or key not in files or entry.get("incomplete") is not False:
+                        continue
+                    try:
+                        detail = mule.call(f"shared/{digest}")
+                    except ServiceError as error:
+                        if error.status == 404:
+                            continue
+                        raise
+                    if (detail.get("hash", "").lower() == digest and detail.get("incomplete") is False
+                            and (detail.get("name"), detail.get("size_bytes")) == key
+                            and detail.get("directory") and Path(detail["directory"]).resolve() == directory):
+                        files[key]["hash"] = digest
+            except (OSError, ServiceError, KeyError, TypeError) as error:
+                record_error("Recuperación de referencias de archivos completados en aMule", error)
+        return list(files.values())
+
+    def assign_completed(self, preferences, digest, item, episode, *, source_name=""):
         path = preferences.movies_directory if item["media_type"] == "movie" else preferences.series_directory
         if not path:
             raise ServiceError("Configura la carpeta de destino de la biblioteca en Ajustes.")
-        if not local_server(preferences.mule_url) or not re.fullmatch(r"[a-f0-9]{32}", digest):
+        if not local_server(preferences.mule_url) or not re.fullmatch(r"(?:incoming:)?[a-f0-9]{32}", digest):
             raise ServiceError("La descarga debe pertenecer al aMule local.")
         mule = Mule(preferences.mule_url, preferences.mule_password, self.stop_event)
-        info = mule.call(f"downloads/{digest}")
+        if digest.startswith("incoming:"):
+            info = self.incoming_file(self.incoming_directory(mule), source_name)
+        else:
+            source_name = ""
+            info = mule.call(f"downloads/{digest}")
+        info = info or {}
         if (info.get("status") != "completed" or info.get("hash", "").lower() != digest
                 or Path(info.get("name") or "").suffix.lower() not in VIDEO_EXTENSIONS):
             raise ServiceError("El archivo ya no figura como vídeo completado en aMule.")
         with closing(self.connect()) as connection, connection:
             change = connection.execute(
-                """INSERT OR IGNORE INTO transfers (server, hash, kind, title, year, season, episode, accepted, tmdb_id)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)""",
-                (mule.base, digest, item["media_type"], title(item), year(item), *(episode or (None, None)), item.get("id")),
+                """INSERT OR IGNORE INTO transfers
+                   (server, hash, kind, title, year, season, episode, accepted, tmdb_id, source_name)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)""",
+                (mule.base, digest, item["media_type"], title(item), year(item), *(episode or (None, None)),
+                 item.get("id"), source_name),
             )
             if not change.rowcount:
                 raise ServiceError("El archivo ya está asignado a la biblioteca.")
@@ -276,7 +405,11 @@ class Organizer:
             file_hash = job["hash"]
             status = queue.get(file_hash, {}).get("status")
             try:
-                if status == "completed":
+                if job["source_name"]:
+                    info = self.incoming_file(self.incoming_directory(mule), job["source_name"])
+                    if not info or info["hash"] != file_hash:
+                        raise ServiceError("El archivo de la carpeta de aMule ha cambiado desde que se asignó.")
+                elif status == "completed":
                     info = mule.call(f"downloads/{file_hash}")
                     if info.get("status") != "completed":
                         continue
@@ -289,8 +422,8 @@ class Organizer:
                         raise
                     if info.get("incomplete") is not False:
                         continue
-                    incoming = mule.call("categories/0").get("save_path")
-                    if not incoming or Path(incoming) != Path(info.get("directory") or ""):
+                    incoming = self.incoming_directory(mule)
+                    if incoming is None or not info.get("directory") or Path(info["directory"]).resolve() != incoming:
                         continue
                 else:
                     if status and not job["accepted"]:
@@ -344,6 +477,8 @@ class Organizer:
         details = source.lstat()
         if not stat.S_ISREG(details.st_mode) or details.st_size != info.get("size_bytes"):
             raise ServiceError("El archivo local no coincide con la descarga finalizada de aMule.")
+        if info.get("source_identity") is not None and file_identity(details) != info["source_identity"]:
+            raise ServiceError("El archivo de origen cambió antes del traslado.")
         destination = plex_destination(root, job, extension, video_resolution(Path(name).stem))
         if not destination.parent.resolve().is_relative_to(root):
             raise ServiceError("La carpeta de destino apunta fuera de la biblioteca.")

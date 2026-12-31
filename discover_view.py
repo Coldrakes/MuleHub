@@ -219,7 +219,7 @@ class DiscoverView(QObject):
         self.loading_motion = QTimer(self, interval=55)
         self.loading_motion.timeout.connect(self.animate_loading)
         self.debounce = QTimer(self, interval=350, singleShot=True)
-        self.debounce.timeout.connect(self.refresh)
+        self.debounce.timeout.connect(window.search_catalog)
         window.query.textEdited.connect(self.schedule_search)
 
         self.button = QPushButton()
@@ -284,8 +284,7 @@ class DiscoverView(QObject):
             QTimer.singleShot(0, self.window.queue_visible_discover_artwork)
 
     def schedule_search(self):
-        if self.active():
-            self.debounce.start()
+        self.debounce.start()
 
     def change_kind(self, kind):
         if self.window.pages.currentWidget() == self.window.collection_page:

@@ -51,6 +51,7 @@ def load_local_metadata(key, folders, catalog, name, stop_event, *, selected=Non
     digest = sha256(json.dumps(key, ensure_ascii=False).encode("utf-8")).hexdigest()[:20]
     paths = [folder / ".mulehub" / f"{digest}.json" for folder in folders]
     for path in paths:
+        check_cancelled(stop_event)
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
             if (data["version"] == 1 and data["item"]["media_type"] == kind and data["item"]["id"]
@@ -104,7 +105,7 @@ def read_matching_metadata(path, series_id):
     return None
 
 
-def load_local_season(record, season, catalog, stop_event, *, refresh=None):
+def load_local_season(record, season, catalog, stop_event, *, refresh=None, on_cached=None):
     check_cancelled(stop_event)
     data, path = record
     identifier = data["item"]["id"]
@@ -127,6 +128,8 @@ def load_local_season(record, season, catalog, stop_event, *, refresh=None):
             return cached
         if catalog is None:
             raise ServiceError("Esta temporada aún no está guardada. Configura TMDB para cargarla.")
+        if cached is not None and on_cached is not None:
+            on_cached(cached)
         try:
             episodes = catalog.get(f"tv/{identifier}/season/{season}")["episodes"]
         except OperationCancelled:
@@ -210,6 +213,16 @@ def read_local_image(path, field):
         return path.with_suffix(f".{field}.jpg").read_bytes()
     except OSError:
         return b""
+
+
+def load_saved_library_metadata(key, folders, name, stop_event, selected, posters):
+    record = load_local_metadata(key, folders, None, name, stop_event, selected=selected)
+    if record:
+        data, path = record
+        poster = read_local_image(path, "poster")
+        if poster:
+            posters.put((data["item"], poster))
+    return record
 
 
 def origin_countries(item):

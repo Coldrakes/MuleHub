@@ -1,10 +1,10 @@
 from math import ceil
 
-from PySide6.QtCore import QEasingCurve, QPropertyAnimation, QSignalBlocker, Qt
+from PySide6.QtCore import QAbstractTableModel, QEasingCurve, QModelIndex, QPropertyAnimation, QSignalBlocker, Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView, QDialog, QDialogButtonBox, QFrame, QHBoxLayout, QHeaderView, QLabel, QProgressBar,
-    QSizePolicy, QStackedLayout, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QSizePolicy, QStackedLayout, QTableView, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 from shiboken6 import isValid
 
@@ -18,7 +18,7 @@ DOWNLOAD_STATES = {
     "paused": ("En pausa", "pending"), "stopped": ("Detenida", "pending"),
     "completing": ("Finalizando", "active"), "completed": ("Completada", "done"),
     "moving": ("Moviendo a la biblioteca", "active"),
-    "unassigned": ("Sin asignar", "pending"), "pending_move": ("Pendiente de mover", "pending"),
+    "unassigned": ("Falta referencia", "error"), "pending_move": ("Pendiente de mover", "pending"),
     "move_error": ("Error de traslado", "error"),
     "missing_destination": ("Sin carpeta de destino", "pending"),
     "erroneous": ("Error", "error"), "insufficient_disk": ("Espacio insuficiente", "error"),
@@ -51,8 +51,89 @@ def table_item(value, tone=""):
     return item
 
 
+class SearchQueueModel(QAbstractTableModel):
+    HEADERS = ("Título", "Estado", "Detalle")
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.rows = []
+        self.positions = {}
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.rows)
+
+    def columnCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.HEADERS)
+
+    def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
+        if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.DisplayRole:
+            return self.HEADERS[section]
+
+    def data(self, index, role=Qt.ItemDataRole.DisplayRole):
+        if not index.isValid():
+            return None
+        key, title, state, note, tone = self.rows[index.row()]
+        if role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole):
+            return (title, state, note)[index.column()]
+        if role == Qt.ItemDataRole.ForegroundRole and index.column() == 1:
+            return QColor(TONES[tone])
+        if role == Qt.ItemDataRole.UserRole and key[0] == "manual":
+            return key[1]
+        return None
+
+    def update_rows(self, rows, positions):
+        if positions != self.positions:
+            self.beginResetModel()
+            self.rows, self.positions = rows, positions
+            self.endResetModel()
+            return
+        changed = [index for index, (old, new) in enumerate(zip(self.rows, rows)) if old != new]
+        self.rows = rows
+        if changed:
+            self.dataChanged.emit(self.index(changed[0], 0), self.index(changed[-1], 2))
+
+
+class SearchQueueTable(QTableView):
+    def __init__(self):
+        super().__init__()
+        self.setModel(SearchQueueModel(self))
+        self.setObjectName("requestTable")
+        self.setAccessibleName("Peticiones de búsqueda")
+        self.setAlternatingRowColors(True)
+        self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.setWordWrap(False)
+        self.verticalHeader().hide()
+        self.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+        header = self.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        self.setColumnWidth(1, 150)
+
+    def update_requests(self, rows):
+        model = self.model()
+        positions = {row[0]: index for index, row in enumerate(rows)}
+        if positions == model.positions:
+            model.update_rows(rows, positions)
+            return
+        current = self.currentIndex()
+        selected = model.rows[current.row()][0] if current.isValid() else None
+        top = self.rowAt(0)
+        anchor = model.rows[top][0] if top >= 0 else None
+        offset = self.rowViewportPosition(top) if top >= 0 else 0
+        scroll = self.verticalScrollBar()
+        position = scroll.value()
+        model.update_rows(rows, positions)
+        if selected in positions:
+            self.selectRow(positions[selected])
+        if anchor in positions:
+            position = scroll.value() + self.rowViewportPosition(positions[anchor]) - offset
+        scroll.setValue(position)
+
+
 class QueueSection(QFrame):
-    def __init__(self, heading, table, action=None, *, empty_text):
+    def __init__(self, heading, table, *actions, empty_text):
         super().__init__()
         self.setObjectName("queueSection")
         layout = QVBoxLayout(self)
@@ -61,7 +142,7 @@ class QueueSection(QFrame):
         header = QHBoxLayout()
         header.addWidget(heading, 1)
         heading.setObjectName("queueSectionHeading")
-        if action is not None:
+        for action in actions:
             action.setObjectName("queueSectionAction")
             header.addWidget(action)
         layout.addLayout(header)
@@ -87,8 +168,8 @@ class QueueSection(QFrame):
         self.setMinimumHeight(105)
 
         def update_empty(*_):
-            if isValid(table) and isValid(empty):
-                empty.setVisible(table.rowCount() == 0)
+            if isValid(table) and isValid(empty) and table.model() is not None:
+                empty.setVisible(table.model().rowCount() == 0)
 
         table.model().rowsInserted.connect(update_empty)
         table.model().rowsRemoved.connect(update_empty)
